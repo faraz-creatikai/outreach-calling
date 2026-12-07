@@ -54,11 +54,12 @@ const NOISE_CANCELLATION = process.env.PLIVO_NOISE_CANCELLATION === 'true' ? 'tr
 
 export const buildPlivoStreamXml = ({ callId }) => {
   const wsUrl = PUBLIC_BASE_URL.replace(/^http/, 'ws') + `/ws/plivo?callId=${callId}`;
+  const recUrl = `${PUBLIC_BASE_URL}/api/plivo/recording?callId=${callId}`;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Record action="${PUBLIC_BASE_URL}/api/plivo/recording?callId=${callId}" method="POST" startOnDialAnswer="true" redirect="false" fileFormat="mp3" />
+  <Record recordSession="true" fileFormat="mp3" recordChannelType="stereo" maxLength="3600" redirect="false" action="${recUrl}" method="POST" callbackUrl="${recUrl}" callbackMethod="POST" />
   <Stream bidirectional="true" keepCallAlive="true" contentType="audio/x-l16;rate=8000" noiseCancellation="${NOISE_CANCELLATION}">
     ${wsUrl}
   </Stream>
 </Response>`;
-};
+};

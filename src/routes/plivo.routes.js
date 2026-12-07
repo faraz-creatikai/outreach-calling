@@ -4,6 +4,22 @@ import { buildPlivoStreamXml } from '../services/plivo.service.js';
 
 const router = Router();
 
+// Fallback: ask Plivo's Recordings API for the recording of a call (used if the callback never arrived)
+const fetchRecordingUrlFromPlivo = async (callUuid) => {
+  const { PLIVO_AUTH_ID, PLIVO_AUTH_TOKEN } = process.env;
+  if (!PLIVO_AUTH_ID || !PLIVO_AUTH_TOKEN || !callUuid) return null;
+
+  const auth = Buffer.from(`${PLIVO_AUTH_ID}:${PLIVO_AUTH_TOKEN}`).toString('base64');
+  const response = await fetch(
+    `https://api.plivo.com/v1/Account/${PLIVO_AUTH_ID}/Recording/?call_uuid=${encodeURIComponent(callUuid)}`,
+    { headers: { Authorization: `Basic ${auth}` } }
+  );
+  if (!response.ok) return null;
+
+  const data = await response.json().catch(() => ({}));
+  return data.objects?.[0]?.recording_url || null;
+};
+
 // 1. Plivo hits this when the recipient answers the phone
 router.post('/answer', async (req, res) => {
   const callId = String(req.query.callId || '');
@@ -25,12 +41,14 @@ router.post('/answer', async (req, res) => {
   res.send(buildPlivoStreamXml({ callId }));
 });
 
-// 2. Plivo posts native MP3 recording URL here
+// 2. Plivo posts the MP3 recording URL here (called twice: at start, and again when the file is ready)
 router.post('/recording', async (req, res) => {
   const callId = String(req.query.callId || '');
   const recordUrl = req.body.RecordUrl || null;
+  const durMs = Number(req.body.RecordingDurationMs ?? req.body.RecordingDuration ?? -1);
 
-  if (callId && recordUrl) {
+  // The first request has duration -1 (file doesn't exist yet), so we only save once it is ready
+  if (callId && recordUrl && durMs > 0) {
     await prisma.outreachCallLog
       .update({
         where: { id: callId },
@@ -65,6 +83,23 @@ router.post('/hangup', async (req, res) => {
         },
       })
       .catch(() => {});
+
+    // Safety net: if no recording URL arrived after ~10s, fetch it from Plivo directly
+    if (duration > 0) {
+      setTimeout(async () => {
+        try {
+          const log = await prisma.outreachCallLog.findUnique({ where: { id: callId } });
+          if (!log || log.recordingUrl || !log.externalCallId) return;
+
+          const url = await fetchRecordingUrlFromPlivo(log.externalCallId);
+          if (url) {
+            await prisma.outreachCallLog.update({ where: { id: callId }, data: { recordingUrl: url } });
+          }
+        } catch (err) {
+          console.error('[Plivo Recording Fallback Error]:', err.message);
+        }
+      }, 10000);
+    }
   }
 
   res.sendStatus(200);
