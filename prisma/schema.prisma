@@ -1,0 +1,120 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// ==================== ENUMS ====================
+
+enum OutreachCallMode {
+  AI
+  MANUAL
+  WEB_TEST
+}
+
+enum OutreachCallStatus {
+  QUEUED
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+  NO_ANSWER
+}
+
+// ==================== MODELS ====================
+
+model OutreachAdmin {
+  id       String  @id @default(uuid())
+  name     String
+  email    String  @unique
+  password String // Hashed with bcryptjs
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// 1. Each CRM backend (apiproperty.ibigdata.in, apidomain.ibigdata.in, etc.)
+model OutreachTenant {
+  id         String  @id @default(uuid())
+  name       String // "Property CRM"
+  domain     String  @unique // "apiproperty.ibigdata.in"
+  apiKey     String  @unique // Sent in x-api-key header
+  webhookUrl String? // Optional: push call result back to CRM
+  isActive   Boolean @default(true)
+
+  agents   OutreachVoiceAgent[]
+  callLogs OutreachCallLog[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// 2. Reusable AI Calling Scripts / Personas per CRM
+model OutreachVoiceAgent {
+  id       String         @id @default(uuid())
+  tenantId String
+  tenant   OutreachTenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  createdByAdminId   String
+  createdByAdminName String?
+
+  name            String
+  language        String  @default("hinglish")
+  systemPrompt    String  @db.LongText
+  greetingMessage String? @db.Text
+
+  llmModel   String  @default("sarvam-105b-conversations")
+  ttsVoiceId String  @default("saanvi")
+  isActive   Boolean @default(true)
+
+  callLogs OutreachCallLog[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId])
+}
+
+// 3. Every Single Call, Web Test, Manual Call, or Broadcast Call
+model OutreachCallLog {
+  id       String         @id @default(uuid())
+  tenantId String
+  tenant   OutreachTenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // Plain string refs to the originating CRM's DB
+  initiatedByAdminId   String
+  initiatedByAdminName String?
+  externalCustomerId   String?
+
+  // Optional grouping if triggered as part of a bulk broadcast
+  batchId   String?
+  batchName String?
+
+  externalCallId String?            @unique
+  mode           OutreachCallMode   @default(AI)
+  status         OutreachCallStatus @default(QUEUED)
+
+  recipientName  String?
+  recipientPhone String
+
+  agentId String?
+  agent   OutreachVoiceAgent? @relation(fields: [agentId], references: [id], onDelete: SetNull)
+
+  durationSec      Int     @default(0)
+  transcript       Json? // [{ role, text, ts }]
+  summary          String? @db.Text
+  recordingUrl     String? @db.Text
+  notes            String? @db.Text
+  estimatedCostInr Float   @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId, initiatedByAdminId])
+  @@index([tenantId, batchId])
+  @@index([status])
+  @@index([createdAt])
+}

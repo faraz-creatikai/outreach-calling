@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CRM Tenants — Outreach Calling</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="container">
+    <div class="topbar">
+      <div>
+        <h1>Outreach Calling — CRM Tenants</h1>
+        <p class="sub" id="adminLabel" style="margin: 4px 0 0;">Loading session...</p>
+      </div>
+    <div class="actions">
+        <a href="/agents"><button class="secondary">Voice Agents</button></a>
+        <a href="/test-call"><button class="secondary">Test Call</button></a>
+        <button class="secondary" id="logoutBtn">Logout</button>
+      </div>
+    </div>
+
+    <div id="alertBox" class="alert"></div>
+
+    <!-- Add New CRM Tenant -->
+    <div class="panel">
+      <h2>Register New CRM Backend</h2>
+      <form id="createTenantForm" class="grid-form">
+        <div>
+          <label for="tName">CRM Name</label>
+          <input type="text" id="tName" placeholder="Property CRM" required />
+        </div>
+        <div>
+          <label for="tDomain">Backend Domain</label>
+          <input type="text" id="tDomain" placeholder="apiproperty.ibigdata.in" required />
+        </div>
+        <div>
+          <label for="tWebhook">Webhook URL (Optional)</label>
+          <input type="url" id="tWebhook" placeholder="https://apiproperty.ibigdata.in/api/outreach/webhook" />
+        </div>
+        <button type="submit">+ Add Tenant</button>
+      </form>
+    </div>
+
+    <!-- Existing Tenants Table -->
+    <div class="panel" style="overflow-x: auto;">
+      <h2>Connected CRM Backends</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>CRM Name</th>
+            <th>Domain</th>
+            <th>API Key (x-api-key)</th>
+            <th>Usage</th>
+            <th>Status</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="tenantsBody">
+          <tr><td colspan="6" style="color: #94a3b8;">Loading tenants...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const token = localStorage.getItem('oc_admin_token');
+    if (!token) window.location.href = '/';
+
+    const alertBox = document.getElementById('alertBox');
+    function showAlert(msg, type = 'success') {
+      alertBox.textContent = msg;
+      alertBox.className = `alert ${type}`;
+      setTimeout(() => { alertBox.className = 'alert'; }, 4000);
+    }
+
+    async function api(url, options = {}) {
+      const res = await fetch(url, {
+        ...options,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          ...(options.headers || {})
+        }
+      });
+      if (res.status === 401) {
+        localStorage.removeItem('oc_admin_token');
+        window.location.href = '/';
+        return null;
+      }
+      return res;
+    }
+
+    async function loadSession() {
+      const res = await api('/api/auth/me');
+      if (!res) return;
+      const { admin } = await res.json();
+      document.getElementById('adminLabel').textContent = `Logged in as ${admin.name} (${admin.email})`;
+    }
+
+    async function loadTenants() {
+      const res = await api('/api/tenants');
+      if (!res) return;
+      const { data } = await res.json();
+      const tbody = document.getElementById('tenantsBody');
+
+      if (!data.length) {
+        tbody.innerHTML = '<tr><td colspan="6" style="color: #94a3b8;">No CRM tenants added yet.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = data.map((t) => `
+        <tr>
+          <td><strong>${t.name}</strong></td>
+          <td>${t.domain}</td>
+          <td>
+            <code>${t.apiKey.slice(0, 12)}...${t.apiKey.slice(-6)}</code>
+            <button class="sm secondary" onclick="copyKey('${t.apiKey}')">Copy</button>
+          </td>
+          <td>${t._count.agents} agents · ${t._count.callLogs} calls</td>
+          <td>
+            <span class="badge ${t.isActive ? 'active' : 'inactive'}">
+              ${t.isActive ? 'Active' : 'Disabled'}
+            </span>
+          </td>
+          <td class="actions">
+            <button class="sm secondary" onclick="toggleTenant('${t.id}', ${!t.isActive})">
+              ${t.isActive ? 'Disable' : 'Enable'}
+            </button>
+            <button class="sm secondary" onclick="regenKey('${t.id}')">Regen Key</button>
+            <button class="sm danger" onclick="deleteTenant('${t.id}', '${t.name}')">Delete</button>
+            <button class="sm secondary" onclick="openTenantTools('${t.apiKey}', '/agents')">Agents</button>
+            <button class="sm secondary" onclick="openTenantTools('${t.apiKey}', '/test-call')">Test Call</button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    window.copyKey = (key) => {
+      navigator.clipboard.writeText(key);
+      showAlert('API key copied to clipboard');
+    };
+
+    window.openTenantTools = (key, path) => {
+      localStorage.setItem('oc_last_tenant_key', key);
+      window.location.href = path;
+    };
+
+    window.toggleTenant = async (id, isActive) => {
+      const res = await api(`/api/tenants/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive })
+      });
+      if (res?.ok) {
+        showAlert(`Tenant ${isActive ? 'enabled' : 'disabled'}`);
+        loadTenants();
+      }
+    };
+
+    window.regenKey = async (id) => {
+      if (!confirm('Regenerating will invalidate the old API key immediately. Continue?')) return;
+      const res = await api(`/api/tenants/${id}/regenerate-key`, { method: 'POST' });
+      if (res?.ok) {
+        const { data } = await res.json();
+        navigator.clipboard.writeText(data.apiKey);
+        showAlert('New API key generated and copied to clipboard');
+        loadTenants();
+      }
+    };
+
+    window.deleteTenant = async (id, name) => {
+      if (!confirm(`Delete "${name}" and all its agents/call logs?`)) return;
+      const res = await api(`/api/tenants/${id}`, { method: 'DELETE' });
+      if (res?.ok) {
+        showAlert('Tenant deleted');
+        loadTenants();
+      }
+    };
+
+    document.getElementById('createTenantForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const res = await api('/api/tenants', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: document.getElementById('tName').value,
+          domain: document.getElementById('tDomain').value,
+          webhookUrl: document.getElementById('tWebhook').value
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showAlert(data.message || 'Failed to create tenant', 'error');
+        return;
+      }
+      navigator.clipboard.writeText(data.data.apiKey);
+      showAlert(`Created ${data.data.name} — API key copied to clipboard`);
+      e.target.reset();
+      loadTenants();
+    });
+
+    document.getElementById('logoutBtn').addEventListener('click', () => {
+      localStorage.removeItem('oc_admin_token');
+      window.location.href = '/';
+    });
+
+    loadSession();
+    loadTenants();
+  </script>
+</body>
+</html>

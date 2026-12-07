@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Voice Agents — Outreach Calling</title>
+  <link rel="stylesheet" href="/style.css" />
+  <style>
+    textarea, select { width: 100%; padding: 10px 12px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 0.92rem; }
+    textarea:focus, select:focus { outline: none; border-color: #38bdf8; }
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    @media (max-width: 768px) { .two-col { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="topbar">
+      <div>
+        <h1>Voice Agents Manager</h1>
+        <p class="sub" style="margin: 4px 0 0;">Manage AI calling personas per CRM tenant</p>
+      </div>
+      <div class="actions">
+        <a href="/tenants"><button class="secondary">← Tenants</button></a>
+        <a href="/test-call"><button class="secondary">Test Call</button></a>
+      </div>
+    </div>
+
+    <div id="alertBox" class="alert"></div>
+
+    <!-- Select / Connect Tenant -->
+    <div class="panel">
+      <h2>1. Connect Tenant (x-api-key)</h2>
+      <div style="display: flex; gap: 10px;">
+        <input type="text" id="apiKey" placeholder="Paste Tenant API Key (oc_...)" />
+        <button type="button" id="connectBtn">Load Agents</button>
+      </div>
+    </div>
+
+    <!-- Create / Edit Agent Form -->
+    <div class="panel" id="formPanel" style="display: none;">
+      <h2 id="formHeading">2. Create Voice Agent</h2>
+      <form id="agentForm">
+        <input type="hidden" id="editAgentId" />
+        <div class="two-col">
+          <div class="field">
+            <label for="aName">Agent Name</label>
+            <input type="text" id="aName" placeholder="e.g. Jaipur Property Sales" required />
+          </div>
+          <div class="field">
+            <label for="aLang">Conversation Language</label>
+            <select id="aLang">
+              <option value="hinglish">Hinglish (Natural Indian)</option>
+              <option value="en">English</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="field">
+            <label for="aVoice">TTS Voice (Bakbak)</label>
+            <select id="aVoice"></select>
+          </div>
+          <div class="field">
+            <label for="aModel">LLM Model</label>
+            <select id="aModel">
+              <option value="sarvam-105b-conversations">Sarvam 105B Conversations</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="aGreeting">Greeting Message (Spoken first on pickup)</label>
+          <input type="text" id="aGreeting" placeholder="Namaste! Main Priya bol rahi hoon CreatikAI se, kya aap se 2 minute baat ho sakti hai?" />
+        </div>
+
+        <div class="field">
+          <label for="aPrompt">System Prompt (Persona & Call Rules)</label>
+          <textarea id="aPrompt" rows="4" placeholder="You are Priya, a friendly real estate advisor speaking everyday conversational Hinglish. Keep answers short (1-2 sentences)..." required></textarea>
+        </div>
+
+        <div class="actions">
+          <button type="submit" id="saveBtn">Create Agent</button>
+          <button type="button" class="secondary" id="cancelEditBtn" style="display: none;">Cancel Edit</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Existing Agents Table -->
+    <div class="panel" id="listPanel" style="display: none; overflow-x: auto;">
+      <h2>3. Tenant Voice Agents</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Language</th>
+            <th>Voice / Model</th>
+            <th>Status</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="agentsBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    let currentAgents = [];
+    let availableVoices = [];
+    const alertBox = document.getElementById('alertBox');
+
+    function showAlert(msg, type = 'success') {
+      alertBox.textContent = msg;
+      alertBox.className = `alert ${type}`;
+      setTimeout(() => { alertBox.className = 'alert'; }, 4000);
+    }
+
+    function getApiKey() {
+      return document.getElementById('apiKey').value.trim();
+    }
+
+    const savedKey = localStorage.getItem('oc_last_tenant_key');
+    if (savedKey) document.getElementById('apiKey').value = savedKey;
+
+    function populateVoiceDropdown() {
+      const select = document.getElementById('aVoice');
+      if (!availableVoices.length) {
+        select.innerHTML = '<option value="d14c3aa6-4f90-4c11-be8f-2633a8c183b4">Priya M1 (hi · m1)</option>';
+        return;
+      }
+
+      const sorted = [...availableVoices].sort((a, b) => {
+        const score = (v) => (v.model === 'm1' && v.language === 'hi' ? 0 : v.model === 'm1' ? 1 : 2);
+        return score(a) - score(b);
+      });
+
+      select.innerHTML = sorted
+        .map((v) => `<option value="${v.id}">${v.name} (${v.language} · ${v.model})</option>`)
+        .join('');
+
+      const priya = sorted.find((v) => v.id === 'd14c3aa6-4f90-4c11-be8f-2633a8c183b4');
+      if (priya) select.value = priya.id;
+    }
+
+    function getVoiceLabel(voiceId) {
+      const found = availableVoices.find((v) => v.id === voiceId);
+      return found ? `${found.name} (${found.model})` : voiceId;
+    }
+
+    async function loadAgents() {
+      const apiKey = getApiKey();
+      if (!apiKey) return showAlert('Please paste a Tenant API Key', 'error');
+
+      const [agentsRes, voicesRes] = await Promise.all([
+        fetch('/api/agents', { headers: { 'x-api-key': apiKey } }),
+        fetch('/api/agents/voices', { headers: { 'x-api-key': apiKey } }),
+      ]);
+
+      const data = await agentsRes.json();
+      if (!agentsRes.ok) {
+        return showAlert(data.message || 'Invalid API Key', 'error');
+      }
+
+      if (voicesRes.ok) {
+        const vData = await voicesRes.json();
+        availableVoices = vData.data || [];
+      }
+
+      localStorage.setItem('oc_last_tenant_key', apiKey);
+      currentAgents = data.data;
+      populateVoiceDropdown();
+
+      document.getElementById('formPanel').style.display = 'block';
+      document.getElementById('listPanel').style.display = 'block';
+      renderAgents();
+    }
+
+    function renderAgents() {
+      const tbody = document.getElementById('agentsBody');
+      if (!currentAgents.length) {
+        tbody.innerHTML = '<tr><td colspan="5" style="color: #94a3b8;">No voice agents created for this CRM yet.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = currentAgents.map((a) => `
+        <tr>
+          <td>
+            <strong>${a.name}</strong>
+            <div style="color: #94a3b8; font-size: 0.78rem; margin-top: 2px;">${a.greetingMessage ? a.greetingMessage.slice(0, 60) + '...' : 'Default greeting'}</div>
+          </td>
+          <td>${a.language}</td>
+          <td><code>${getVoiceLabel(a.ttsVoiceId)}</code> · <code>${a.llmModel}</code></td>
+          <td>
+            <span class="badge ${a.isActive ? 'active' : 'inactive'}">
+              ${a.isActive ? 'Active' : 'Disabled'}
+            </span>
+          </td>
+          <td class="actions">
+            <button class="sm secondary" onclick="startEdit('${a.id}')">Edit</button>
+            <button class="sm secondary" onclick="toggleAgent('${a.id}', ${!a.isActive})">${a.isActive ? 'Disable' : 'Enable'}</button>
+            <button class="sm danger" onclick="deleteAgent('${a.id}', '${a.name}')">Delete</button>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    window.startEdit = (id) => {
+      const agent = currentAgents.find((a) => a.id === id);
+      if (!agent) return;
+      document.getElementById('editAgentId').value = agent.id;
+      document.getElementById('aName').value = agent.name;
+      document.getElementById('aLang').value = agent.language;
+      if ([...document.getElementById('aVoice').options].some((o) => o.value === agent.ttsVoiceId)) {
+        document.getElementById('aVoice').value = agent.ttsVoiceId;
+      }
+      if ([...document.getElementById('aModel').options].some((o) => o.value === agent.llmModel)) {
+        document.getElementById('aModel').value = agent.llmModel;
+      }
+      document.getElementById('aGreeting').value = agent.greetingMessage || '';
+      document.getElementById('aPrompt').value = agent.systemPrompt;
+      document.getElementById('formHeading').textContent = `Edit Agent: ${agent.name}`;
+      document.getElementById('saveBtn').textContent = 'Save Changes';
+      document.getElementById('cancelEditBtn').style.display = 'inline-block';
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    };
+
+    function resetForm() {
+      document.getElementById('agentForm').reset();
+      document.getElementById('editAgentId').value = '';
+      populateVoiceDropdown();
+      document.getElementById('formHeading').textContent = '2. Create Voice Agent';
+      document.getElementById('saveBtn').textContent = 'Create Agent';
+      document.getElementById('cancelEditBtn').style.display = 'none';
+    }
+
+    document.getElementById('cancelEditBtn').addEventListener('click', resetForm);
+    document.getElementById('connectBtn').addEventListener('click', loadAgents);
+
+    document.getElementById('agentForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const apiKey = getApiKey();
+      const editId = document.getElementById('editAgentId').value;
+
+      const payload = {
+        createdByAdminId: 'portal_admin',
+        createdByAdminName: 'Portal Admin',
+        name: document.getElementById('aName').value,
+        language: document.getElementById('aLang').value,
+        ttsVoiceId: document.getElementById('aVoice').value,
+        llmModel: document.getElementById('aModel').value,
+        greetingMessage: document.getElementById('aGreeting').value,
+        systemPrompt: document.getElementById('aPrompt').value,
+      };
+
+      const url = editId ? `/api/agents/${editId}` : '/api/agents';
+      const method = editId ? 'PATCH' : 'POST';
+
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+
+      if (!res.ok) {
+        return showAlert(data.message || 'Failed to save agent', 'error');
+      }
+
+      showAlert(editId ? 'Agent updated' : 'Agent created');
+      resetForm();
+      loadAgents();
+    });
+
+    window.toggleAgent = async (id, isActive) => {
+      const res = await fetch(`/api/agents/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': getApiKey() },
+        body: JSON.stringify({ isActive }),
+      });
+      if (res.ok) {
+        showAlert(`Agent ${isActive ? 'enabled' : 'disabled'}`);
+        loadAgents();
+      }
+    };
+
+    window.deleteAgent = async (id, name) => {
+      if (!confirm(`Delete agent "${name}"?`)) return;
+      const res = await fetch(`/api/agents/${id}`, {
+        method: 'DELETE',
+        headers: { 'x-api-key': getApiKey() },
+      });
+      if (res.ok) {
+        showAlert('Agent deleted');
+        loadAgents();
+      }
+    };
+
+    if (savedKey) loadAgents();
+  </script>
+</body>
+</html>

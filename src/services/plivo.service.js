@@ -1,0 +1,61 @@
+import ApiError from '../utils/ApiError.js';
+
+const PLIVO_AUTH_ID = process.env.PLIVO_AUTH_ID;
+const PLIVO_AUTH_TOKEN = process.env.PLIVO_AUTH_TOKEN;
+const PLIVO_CALLER_ID = process.env.PLIVO_CALLER_ID;
+const PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL;
+
+const getAuthHeader = () => {
+  if (!PLIVO_AUTH_ID || !PLIVO_AUTH_TOKEN || !PLIVO_CALLER_ID || !PUBLIC_BASE_URL) {
+    throw new ApiError(500, 'Plivo credentials or PUBLIC_BASE_URL not configured');
+  }
+  const token = Buffer.from(`${PLIVO_AUTH_ID}:${PLIVO_AUTH_TOKEN}`).toString('base64');
+  return `Basic ${token}`;
+};
+
+export const placePlivoOutboundCall = async ({ callId, toPhone }) => {
+  const cleanTo = String(toPhone).replace(/[\s()-]/g, '');
+  const answerUrl = `${PUBLIC_BASE_URL}/api/plivo/answer?callId=${callId}`;
+  const hangupUrl = `${PUBLIC_BASE_URL}/api/plivo/hangup?callId=${callId}`;
+
+  const response = await fetch(
+    `https://api.plivo.com/v1/Account/${PLIVO_AUTH_ID}/Call/`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: getAuthHeader(),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: PLIVO_CALLER_ID,
+        to: cleanTo,
+        answer_url: answerUrl,
+        answer_method: 'POST',
+        hangup_url: hangupUrl,
+        hangup_method: 'POST',
+        ring_timeout: 35,
+      }),
+    }
+  );
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    console.error('[Plivo Outbound Error]:', response.status, data);
+    throw new ApiError(502, data.error || 'Failed to initiate Plivo phone call');
+  }
+
+  return {
+    requestUuid: Array.isArray(data.request_uuid) ? data.request_uuid[0] : data.request_uuid,
+  };
+};
+
+export const buildPlivoStreamXml = ({ callId }) => {
+  const wsUrl = PUBLIC_BASE_URL.replace(/^http/, 'ws') + `/ws/plivo?callId=${callId}`;
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Record action="${PUBLIC_BASE_URL}/api/plivo/recording?callId=${callId}" method="POST" startOnDialAnswer="true" redirect="false" fileFormat="mp3" />
+  <Stream bidirectional="true" keepCallAlive="true" contentType="audio/x-l16;rate=8000" noiseCancellation="true">
+    ${wsUrl}
+  </Stream>
+</Response>`;
+};

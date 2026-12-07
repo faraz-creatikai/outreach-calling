@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Outreach Calling — Admin</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="center-wrap">
+    <div class="card">
+      <h1 id="formTitle">Admin Login</h1>
+      <p class="sub" id="formSub">Sign in to manage CRM tenants and API keys.</p>
+      <div id="alertBox" class="alert"></div>
+
+      <form id="authForm">
+        <div class="field" id="nameField" style="display: none;">
+          <label for="name">Admin Name</label>
+          <input type="text" id="name" placeholder="Farazuddin" />
+        </div>
+
+        <div class="field">
+          <label for="email">Email</label>
+          <input type="email" id="email" placeholder="admin@ibigdata.in" required />
+        </div>
+
+        <div class="field">
+          <label for="password">Password</label>
+          <input type="password" id="password" placeholder="••••••••" required />
+        </div>
+
+        <button type="submit" class="full" id="submitBtn">Sign In</button>
+      </form>
+
+      <p class="sub" style="text-align: center; margin-top: 16px; margin-bottom: 0;">
+        <a href="#" id="toggleModeLink" style="color: #38bdf8; text-decoration: none;">First time? Set up admin account</a>
+      </p>
+    </div>
+  </div>
+
+  <script>
+    let isSetupMode = false;
+    const alertBox = document.getElementById('alertBox');
+
+    function showAlert(msg, type = 'error') {
+      alertBox.textContent = msg;
+      alertBox.className = `alert ${type}`;
+    }
+
+    function setMode(setup) {
+      isSetupMode = setup;
+      alertBox.className = 'alert';
+      if (setup) {
+        document.getElementById('formTitle').textContent = 'Initial Admin Setup';
+        document.getElementById('formSub').textContent = 'Create your primary admin account (locks after setup).';
+        document.getElementById('nameField').style.display = 'block';
+        document.getElementById('name').required = true;
+        document.getElementById('submitBtn').textContent = 'Create Admin & Continue';
+        document.getElementById('toggleModeLink').textContent = 'Already initialized? Sign in';
+      } else {
+        document.getElementById('formTitle').textContent = 'Admin Login';
+        document.getElementById('formSub').textContent = 'Sign in to manage CRM tenants and API keys.';
+        document.getElementById('nameField').style.display = 'none';
+        document.getElementById('name').required = false;
+        document.getElementById('submitBtn').textContent = 'Sign In';
+        document.getElementById('toggleModeLink').textContent = 'First time? Set up admin account';
+      }
+    }
+
+    document.getElementById('toggleModeLink').addEventListener('click', (e) => {
+      e.preventDefault();
+      setMode(!isSetupMode);
+    });
+
+    async function init() {
+      const existingToken = localStorage.getItem('oc_admin_token');
+      if (existingToken) {
+        const meRes = await fetch('/api/auth/me', {
+          headers: { Authorization: `Bearer ${existingToken}` }
+        });
+        if (meRes.ok) {
+          window.location.href = '/tenants';
+          return;
+        }
+        localStorage.removeItem('oc_admin_token');
+      }
+
+      try {
+        const statusRes = await fetch('/api/auth/status');
+        if (statusRes.ok) {
+          const { hasAdmin } = await statusRes.json();
+          setMode(!hasAdmin);
+        } else {
+          setMode(false);
+        }
+      } catch {
+        setMode(false);
+      }
+    }
+
+    document.getElementById('authForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      alertBox.className = 'alert';
+
+      const endpoint = isSetupMode ? '/api/auth/setup' : '/api/auth/login';
+      const payload = {
+        email: document.getElementById('email').value,
+        password: document.getElementById('password').value,
+        ...(isSetupMode && { name: document.getElementById('name').value })
+      };
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+
+      if (!res.ok) {
+        showAlert(data.message || 'Authentication failed');
+        if (res.status === 403) setMode(false);
+        return;
+      }
+
+      localStorage.setItem('oc_admin_token', data.token);
+      window.location.href = '/tenants';
+    });
+
+    init();
+  </script>
+</body>
+</html>
