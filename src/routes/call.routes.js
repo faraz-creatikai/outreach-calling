@@ -52,7 +52,9 @@ router.post('/start', async (req, res, next) => {
       include: { agent: { select: { id: true, name: true, ttsVoiceId: true } } },
     });
 
-   if (mode === 'AI') {
+    let wsUrl = null;
+
+    if (mode === 'AI') {
       const plivoCall = await placePlivoOutboundCall({
         callId: callLog.id,
         toPhone: callLog.recipientPhone,

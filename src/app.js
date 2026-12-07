@@ -59,8 +59,8 @@ app.use('/api/agents', agentRoutes);
 app.use('/api/calls', callRoutes);
 
 // 404 handler routed through global errorHandler
-app.use((_req, _res, next) => {
-  next(new ApiError(404, 'Endpoint not found'));
+app.use((req, _res, next) => {
+  next(new ApiError(404, `Endpoint not found: ${req.method} ${req.originalUrl}`));
 });
 
 app.use(errorHandler);
