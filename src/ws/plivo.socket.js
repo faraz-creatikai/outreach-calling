@@ -6,26 +6,24 @@ import { synthesizeSpeech } from '../services/tts.service.js';
 
 const plivoSessions = new Map();
 
-// Wrap raw 8kHz 16-bit mono PCM in a 44-byte WAV header for STT
 const pcm8kToWav = (pcmBuffer) => {
   const header = Buffer.alloc(44);
   header.write('RIFF', 0);
   header.writeUInt32LE(36 + pcmBuffer.length, 4);
   header.write('WAVE', 8);
   header.write('fmt ', 12);
-  header.writeUInt32LE(16, 16);        // PCM chunk size
-  header.writeUInt16LE(1, 20);         // Linear PCM
-  header.writeUInt16LE(1, 22);         // Mono
-  header.writeUInt32LE(8000, 24);      // 8kHz sample rate
-  header.writeUInt32LE(16000, 28);     // Byte rate (8000 * 2)
-  header.writeUInt16LE(2, 32);         // Block align
-  header.writeUInt16LE(16, 34);        // Bits per sample
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(8000, 24);
+  header.writeUInt32LE(16000, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
   header.write('data', 36);
   header.writeUInt32LE(pcmBuffer.length, 40);
   return Buffer.concat([header, pcmBuffer]);
 };
 
-// Downsample 24kHz 16-bit mono WAV from Bakbak TTS -> 8kHz 16-bit mono PCM for Plivo
 const downsample24kWavTo8kPcm = (wavBase64) => {
   const wavBuf = Buffer.from(wavBase64, 'base64');
   const pcm24k = wavBuf.length > 44 ? wavBuf.subarray(44) : wavBuf;
@@ -40,7 +38,6 @@ const downsample24kWavTo8kPcm = (wavBase64) => {
   return pcm8k;
 };
 
-// Simple RMS energy detector to detect speech vs silence on 8kHz PCM frames
 const getFrameRms = (pcmChunk) => {
   const samples = Math.floor(pcmChunk.length / 2);
   if (!samples) return 0;
@@ -51,6 +48,9 @@ const getFrameRms = (pcmChunk) => {
   }
   return Math.sqrt(sumSq / samples);
 };
+
+// Chunk 8kHz 16-bit PCM into ~160ms slices (2560 bytes) so Plivo can clear queue cleanly on barge-in
+const CHUNK_BYTES_160MS = 320 * 2 * 4; // 2560 bytes
 
 export const initPlivoSocket = (wss) => {
   wss.on('connection', async (ws, req) => {
@@ -76,6 +76,7 @@ export const initPlivoSocket = (wss) => {
 
       const session = {
         callId,
+        streamId: null,
         startedAt: Date.now(),
         voiceId: callLog.agent?.ttsVoiceId || null,
         llmModel: callLog.agent?.llmModel || 'sarvam-105b-conversations',
@@ -85,15 +86,123 @@ export const initPlivoSocket = (wss) => {
         totalCostInr: 0,
         speechChunks: [],
         silentFrames: 0,
+        voicedFrames: 0,
         hasSpoken: false,
+        isSpeaking: false,
         isProcessing: false,
+        speechGeneration: 0, // Increments on barge-in to cancel stale LLM/TTS output
       };
       plivoSessions.set(callId, session);
+
+      const triggerBargeIn = () => {
+        session.speechGeneration += 1;
+        session.isSpeaking = false;
+        if (session.streamId && ws.readyState === ws.OPEN) {
+          ws.send(
+            JSON.stringify({
+              event: 'clearAudio',
+              streamId: session.streamId,
+            })
+          );
+        }
+      };
+
+      const speakToCaller = async (text) => {
+        const gen = session.speechGeneration;
+        if (!text || gen !== session.speechGeneration) return;
+
+        const tts = await synthesizeSpeech({
+          text,
+          voiceId: session.voiceId,
+          language: session.sttLanguage,
+        });
+        session.totalCostInr += tts.costInr || 0;
+
+        // Abort sending if user interrupted while TTS was generating
+        if (gen !== session.speechGeneration || ws.readyState !== ws.OPEN) return;
+
+        session.messages.push({ role: 'assistant', content: text });
+        session.transcript.push({ role: 'assistant', text, ts: new Date().toISOString() });
+
+        if (tts.audioBase64) {
+          const pcm8k = downsample24kWavTo8kPcm(tts.audioBase64);
+          session.isSpeaking = true;
+
+          for (let offset = 0; offset < pcm8k.length; offset += CHUNK_BYTES_160MS) {
+            if (gen !== session.speechGeneration || ws.readyState !== ws.OPEN) {
+              session.isSpeaking = false;
+              return;
+            }
+            const slice = pcm8k.subarray(offset, offset + CHUNK_BYTES_160MS);
+            ws.send(
+              JSON.stringify({
+                event: 'playAudio',
+                media: {
+                  contentType: 'audio/x-l16',
+                  sampleRate: 8000,
+                  payload: slice.toString('base64'),
+                },
+              })
+            );
+          }
+          session.isSpeaking = false;
+        }
+      };
+
+      const processCallerUtterance = async (pcmBuffer) => {
+        // Require at least ~0.35s of audio (~5600 bytes at 8kHz 16-bit mono)
+        if (pcmBuffer.length < 5600 || session.voicedFrames < 6) {
+          session.voicedFrames = 0;
+          return;
+        }
+
+        const gen = session.speechGeneration;
+        session.voicedFrames = 0;
+        session.isProcessing = true;
+
+        try {
+          const wavBuffer = pcm8kToWav(pcmBuffer);
+          const stt = await transcribeAudioBuffer({
+            audioBuffer: wavBuffer,
+            filename: 'caller.wav',
+            mimeType: 'audio/wav',
+            language: session.sttLanguage,
+          });
+
+          const userText = stt.text?.trim();
+          console.log(`[Plivo STT][${callId}]:`, userText || '(empty)');
+          if (!userText || gen !== session.speechGeneration) return;
+
+          session.messages.push({ role: 'user', content: userText });
+          session.transcript.push({ role: 'user', text: userText, ts: new Date().toISOString() });
+
+          const llm = await generateReply({
+            messages: session.messages,
+            model: session.llmModel,
+          });
+          session.totalCostInr += llm.costInr || 0;
+
+          if (llm.text && gen === session.speechGeneration) {
+            await speakToCaller(llm.text);
+          }
+        } catch (err) {
+          console.error('[Plivo Turn Error]:', err);
+        } finally {
+          session.isProcessing = false;
+        }
+      };
 
       ws.on('close', async () => {
         const s = plivoSessions.get(callId);
         if (!s) return;
         plivoSessions.delete(callId);
+
+        // Flush any remaining speech buffer when caller hangs up
+        if (s.speechChunks.length > 0 && s.voicedFrames >= 6) {
+          const leftover = Buffer.concat(s.speechChunks);
+          s.speechChunks = [];
+          await processCallerUtterance(leftover);
+        }
 
         const durationSec = Math.max(1, Math.round((Date.now() - s.startedAt) / 1000));
         await prisma.outreachCallLog
@@ -109,72 +218,12 @@ export const initPlivoSocket = (wss) => {
           .catch(() => {});
       });
 
-      const speakToCaller = async (text) => {
-        session.messages.push({ role: 'assistant', content: text });
-        session.transcript.push({ role: 'assistant', text, ts: new Date().toISOString() });
-
-        const tts = await synthesizeSpeech({
-          text,
-          voiceId: session.voiceId,
-          language: session.sttLanguage,
-        });
-        session.totalCostInr += tts.costInr;
-
-        if (tts.audioBase64 && ws.readyState === ws.OPEN) {
-          const pcm8k = downsample24kWavTo8kPcm(tts.audioBase64);
-          ws.send(
-            JSON.stringify({
-              event: 'playAudio',
-              media: {
-                contentType: 'audio/x-l16',
-                sampleRate: 8000,
-                payload: pcm8k.toString('base64'),
-              },
-            })
-          );
-        }
-      };
-
-      const processCallerUtterance = async (pcmBuffer) => {
-        if (session.isProcessing || pcmBuffer.length < 6400) return; // Ignore < 0.4s noise
-        session.isProcessing = true;
-
-        try {
-          const wavBuffer = pcm8kToWav(pcmBuffer);
-          const stt = await transcribeAudioBuffer({
-            audioBuffer: wavBuffer,
-            filename: 'caller.wav',
-            mimeType: 'audio/wav',
-            language: session.sttLanguage,
-          });
-
-          const userText = stt.text?.trim();
-          if (!userText) return;
-
-          session.messages.push({ role: 'user', content: userText });
-          session.transcript.push({ role: 'user', text: userText, ts: new Date().toISOString() });
-
-          const llm = await generateReply({
-            messages: session.messages,
-            model: session.llmModel,
-          });
-          session.totalCostInr += llm.costInr;
-
-          if (llm.text) {
-            await speakToCaller(llm.text);
-          }
-        } catch (err) {
-          console.error('[Plivo Turn Error]:', err);
-        } finally {
-          session.isProcessing = false;
-        }
-      };
-
       ws.on('message', async (raw) => {
         try {
           const msg = JSON.parse(raw.toString());
 
           if (msg.event === 'start') {
+            session.streamId = msg.start?.streamId || msg.streamId || null;
             await speakToCaller(greeting);
           }
 
@@ -182,17 +231,26 @@ export const initPlivoSocket = (wss) => {
             const pcmChunk = Buffer.from(msg.media.payload, 'base64');
             const rms = getFrameRms(pcmChunk);
 
-            if (rms > 450) {
-              // Caller is speaking
-              session.hasSpoken = true;
+            // Lower threshold (180) catches quieter mobile/PSTN speech clearly
+            const isVoiceFrame = rms > 180;
+
+            if (isVoiceFrame) {
+              if (!session.hasSpoken) {
+                session.hasSpoken = true;
+                // Caller started talking -> immediately interrupt AI playback
+                if (session.isSpeaking || session.isProcessing) {
+                  triggerBargeIn();
+                }
+              }
+              session.voicedFrames += 1;
               session.silentFrames = 0;
               session.speechChunks.push(pcmChunk);
             } else if (session.hasSpoken) {
               session.speechChunks.push(pcmChunk);
               session.silentFrames += 1;
 
-              // ~45 silent 20ms frames = ~900ms pause -> end of caller turn
-              if (session.silentFrames >= 45) {
+              // ~35 frames (~700ms pause) ends the caller's turn
+              if (session.silentFrames >= 35) {
                 const fullUtterance = Buffer.concat(session.speechChunks);
                 session.speechChunks = [];
                 session.silentFrames = 0;
