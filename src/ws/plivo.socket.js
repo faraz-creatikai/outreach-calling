@@ -1,6 +1,10 @@
 import { URL } from 'url';
 import prisma from '../config/prisma.js';
-import { transcribeAudioBuffer, preprocessPcm8kToWav16k } from '../services/stt.service.js';
+import {
+  AssemblyAIStreamingSession,
+  buildSttPrompt,
+  estimateSttCostInr,
+} from '../services/assemblyai-stream.service.js';
 import { generateReplyStream } from '../services/llm.service.js';
 import { synthesizeSpeech } from '../services/tts.service.js';
 
@@ -10,14 +14,6 @@ const plivoSessions = new Map();
 // TUNABLES (override from .env if needed)
 // ============================================================================
 const num = (v, d) => (Number.isFinite(Number(v)) && v !== undefined && v !== '' ? Number(v) : d);
-
-const ENDPOINT_MS = num(process.env.VAD_ENDPOINT_MS, 550); // silence that ends the caller's turn
-const PREROLL_MS = 300; // audio kept from BEFORE speech is detected (soft word starts)
-const START_VOICED_MS = num(process.env.VAD_START_MS, 60); // voiced audio needed to start a turn
-const BARGE_VOICED_MS = num(process.env.VAD_BARGE_MS, 100); // voiced audio needed to interrupt the AI
-const MIN_SPEECH_MS = 160; // ignore blips shorter than this
-const MAX_UTTERANCE_MS = 15000;
-const KEEP_TAIL_MS = 250; // silence left on the end of the clip sent to STT
 
 const MAX_SENTENCES = num(process.env.REPLY_MAX_SENTENCES, 2); // hard cap on AI turn length
 const LLM_MAX_TOKENS = num(process.env.LLM_MAX_TOKENS, 110);
@@ -34,9 +30,9 @@ const VOICE_RULES = `
 - If the caller says something short (haan, ok, theek hai), just continue naturally with one short line.
 - If the caller wants to end the call or is not interested, politely say goodbye in one line.`;
 
-const REPROMPT = {
-  hi: 'Sorry, aapki awaaz thodi clear nahi aayi. Kya aap ek baar phir bol sakte hain?',
-  en: "Sorry, I couldn't hear that clearly. Could you please say it once more?",
+const STT_DOWN_APOLOGY = {
+  hi: 'Sorry, abhi hamare system mein thodi technical problem aa gayi hai. Hum aapko thodi der baad call karte hain. Dhanyavaad!',
+  en: "Sorry, we're having a technical problem on our side. We'll call you back shortly. Thank you!",
 };
 
 // ============================================================================
@@ -59,18 +55,6 @@ const downsample24kWavTo8kPcm = (wavBase64) => {
   return pcm8k;
 };
 
-const getFrameRms = (pcmChunk) => {
-  const samples = Math.floor(pcmChunk.length / 2);
-  if (!samples) return 0;
-  let sumSq = 0;
-  for (let i = 0; i < samples; i++) {
-    const s = pcmChunk.readInt16LE(i * 2);
-    sumSq += s * s;
-  }
-  return Math.sqrt(sumSq / samples);
-};
-
-const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const bytesToMs = (bytes) => bytes / 16; // 8kHz * 16-bit mono = 16 bytes per ms
 
 // 8kHz 16-bit PCM -> ~160ms slices so Plivo can clear its queue cleanly on barge-in
@@ -119,21 +103,15 @@ export const initPlivoSocket = (wss) => {
         startedAt: Date.now(),
         voiceId: callLog.agent?.ttsVoiceId || null,
         llmModel: callLog.agent?.llmModel || 'sarvam-105b-conversations',
+        // language used for TTS + the apology line ('en' | 'hi'). STT steering is decided separately below.
         sttLanguage: callLog.agent?.language === 'en' ? 'en' : 'hi',
         messages: [{ role: 'system', content: systemPrompt }],
         transcript: [],
         totalCostInr: 0,
 
-        // --- adaptive VAD state ---
-        noiseFloor: 50,
-        preroll: [],
-        prerollMs: 0,
-        speaking: false,
-        voicedRunMs: 0,
-        voicedMs: 0,
-        silenceMs: 0,
-        speechChunks: [],
-        speechMs: 0,
+        stt: null, // AssemblyAI streaming session (one per call)
+        closing: false, // true once the call is ending: finals are only appended to the transcript
+        sttDown: false,
 
         // --- turn / playback state ---
         pendingSpeech: 0, // sentences queued for TTS/playback but not yet sent
@@ -141,7 +119,6 @@ export const initPlivoSocket = (wss) => {
         isProcessing: false,
         turn: 0,
         speechGeneration: 0, // Increments on barge-in to cancel stale LLM/TTS output
-        emptyStreak: 0,
         replySeq: 0,
         lastAssistant: { replyId: -1, index: -1 },
       };
@@ -170,6 +147,10 @@ export const initPlivoSocket = (wss) => {
           session.lastAssistant = { replyId, index: session.messages.length - 1 };
         }
         session.transcript.push({ role: 'assistant', text, ts: new Date().toISOString() });
+
+        // Tell the STT what the agent just said, so the caller's NEXT answer is transcribed in context
+        // ("yes", "7pm", spelled-out emails/IDs, similar-sounding words). Each update replaces the previous.
+        session.stt?.updateAgentContext(session.messages[session.lastAssistant.index].content);
       };
 
       const addUserText = (text) => {
@@ -252,37 +233,16 @@ export const initPlivoSocket = (wss) => {
         await speaker.done();
       };
 
-      // ----- one caller turn: STT -> LLM (streaming) -> TTS (per sentence) -----
-      const processCallerUtterance = async (pcmBuffer, voicedMs) => {
-        if (voicedMs < MIN_SPEECH_MS || pcmBuffer.length < 2400) return;
-
+      // ----- one caller turn: final transcript -> LLM (streaming) -> TTS (per sentence) -----
+      const processCallerTurn = async (userText, turnInfo) => {
         const turn = ++session.turn;
         const gen = session.speechGeneration;
         session.isProcessing = true;
-        const t0 = Date.now();
+        const t0 = Date.now(); // the final transcript has just arrived
 
         try {
-          const stt = await transcribeAudioBuffer({
-            audioBuffer: preprocessPcm8kToWav16k(pcmBuffer),
-            filename: 'caller.wav',
-            mimeType: 'audio/wav',
-            language: session.sttLanguage,
-          });
-
-          const userText = stt.text?.trim();
-          const tStt = Date.now() - t0;
-          console.log(`[Plivo STT][${callId}] (${tStt}ms, ${Math.round(voicedMs)}ms voiced):`, userText || '(empty)');
-          if (gen !== session.speechGeneration) return;
-
-          if (!userText) {
-            session.emptyStreak += 1;
-            // Caller clearly spoke for a while but nothing was understood -> ask once, politely
-            if (voicedMs >= 700 && session.emptyStreak === 1) {
-              await speakText(REPROMPT[session.sttLanguage] || REPROMPT.hi);
-            }
-            return;
-          }
-          session.emptyStreak = 0;
+          const conf = turnInfo.avgConfidence == null ? 'n/a' : turnInfo.avgConfidence.toFixed(2);
+          console.log(`[Plivo STT][${callId}] final #${turnInfo.order} (conf ${conf}):`, userText);
           addUserText(userText);
 
           const speaker = createSpeaker(gen);
@@ -294,7 +254,7 @@ export const initPlivoSocket = (wss) => {
             if (stopQueueing || !s) return;
             if (!firstSentenceAt) {
               firstSentenceAt = Date.now();
-              console.log(`[Plivo][${callId}] first sentence ready ${firstSentenceAt - t0}ms after caller stopped`);
+              console.log(`[Plivo][${callId}] first sentence ready ${firstSentenceAt - t0}ms after final transcript`);
             }
             speaker.queue(s);
             if (speaker.count() >= MAX_SENTENCES) stopQueueing = true; // keep replies short
@@ -332,28 +292,63 @@ export const initPlivoSocket = (wss) => {
         }
       };
 
+      // ----- AssemblyAI streaming STT -----
+      // Hinglish => no language steering (native Hindi/English code-switching; the docs warn that listing
+      // several codes can make speech come out in the wrong language). English agents => ['en'].
+      const stt = new AssemblyAIStreamingSession({
+        callId,
+        languageCodes: callLog.agent?.language === 'en' ? ['en'] : null,
+        prompt: buildSttPrompt({
+          language: callLog.agent?.language === 'en' ? 'en' : 'hinglish',
+          tenantName: callLog.tenant?.name,
+          recipientName: callLog.recipientName,
+        }),
+        agentContext: greeting, // the caller's first words are a reply to the greeting
+      });
+      session.stt = stt;
+
+      // Caller started talking. AssemblyAI only emits this once the model has produced real words
+      // (noise alone does not trigger it), which the docs call a reliable barge-in signal.
+      stt.on('speech_started', () => {
+        if (session.closing) return;
+        if (isAiAudible() || session.isProcessing) triggerBargeIn();
+      });
+
+      stt.on('final', (turnInfo) => {
+        const text = turnInfo.text;
+        if (!text || !/[\p{L}\p{N}]/u.test(text)) return; // empty / punctuation-only final: ignore
+
+        if (session.closing) {
+          // call is over: keep the words in the transcript, but do not trigger an AI reply
+          session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
+          return;
+        }
+        processCallerTurn(text, turnInfo).catch((e) => console.error('[Plivo Turn Error]:', e));
+      });
+
+      stt.on('failed', async ({ reason }) => {
+        // The AI can no longer hear the caller. Say so once instead of leaving dead air.
+        console.error(`[Plivo][${callId}] STT unavailable (${reason})`);
+        if (session.sttDown || session.closing) return;
+        session.sttDown = true;
+        triggerBargeIn();
+        await speakText(STT_DOWN_APOLOGY[session.sttLanguage] || STT_DOWN_APOLOGY.hi).catch(() => {});
+      });
+
+      stt.start();
+
       // ----- WebSocket lifecycle -----
       ws.on('close', async () => {
         const s = plivoSessions.get(callId);
         if (!s) return;
         plivoSessions.delete(callId);
+        s.closing = true;
 
-        // Caller hung up mid-sentence: still transcribe it so the transcript is complete (no AI reply)
-        if (s.speaking && s.voicedMs >= MIN_SPEECH_MS) {
-          try {
-            const stt = await transcribeAudioBuffer({
-              audioBuffer: preprocessPcm8kToWav16k(Buffer.concat(s.speechChunks)),
-              filename: 'caller.wav',
-              mimeType: 'audio/wav',
-              language: s.sttLanguage,
-            });
-            if (stt.text?.trim()) {
-              s.transcript.push({ role: 'user', text: stt.text.trim(), ts: new Date().toISOString() });
-            }
-          } catch {
-            /* ignore */
-          }
-        }
+        // Terminate the STT session and WAIT for its final turn: if the caller hung up mid-sentence,
+        // that last (formatted) transcript is delivered during Terminate. Also stops STT billing.
+        const summary = await stt.terminate().catch(() => null);
+        const sttSeconds = summary?.sessionSeconds ?? Math.round((Date.now() - s.startedAt) / 1000);
+        s.totalCostInr += estimateSttCostInr(sttSeconds);
 
         const durationSec = Math.max(1, Math.round((Date.now() - s.startedAt) / 1000));
         await prisma.outreachCallLog
@@ -369,80 +364,7 @@ export const initPlivoSocket = (wss) => {
           .catch(() => {});
       });
 
-      const finishUtterance = () => {
-        const chunks = session.speechChunks;
-        const silenceMs = session.silenceMs;
-        const voicedMs = session.voicedMs;
-
-        // trim trailing silence down to a short natural tail
-        let buf = Buffer.concat(chunks);
-        const trimMs = silenceMs - KEEP_TAIL_MS;
-        if (trimMs > 0) buf = buf.subarray(0, Math.max(0, buf.length - Math.floor(trimMs * 16)));
-
-        session.speaking = false;
-        session.speechChunks = [];
-        session.speechMs = 0;
-        session.silenceMs = 0;
-        session.voicedMs = 0;
-        session.voicedRunMs = 0;
-
-        processCallerUtterance(buf, voicedMs).catch((e) => console.error('[Plivo Utterance Error]:', e));
-      };
-
-      const handleMediaFrame = (pcmChunk) => {
-        const ms = bytesToMs(pcmChunk.length);
-        if (!ms) return;
-        const rms = getFrameRms(pcmChunk);
-        const audible = isAiAudible();
-
-        // Adaptive thresholds: follow the line's noise floor so QUIET callers are still detected,
-        // and use hysteresis (lower "keep" threshold) so soft word endings are not chopped.
-        const startThr = clamp(session.noiseFloor * 2.6, 70, 500) * (audible ? 1.4 : 1);
-        const keepThr = clamp(session.noiseFloor * 1.7, 50, 350);
-        const voiced = rms > (session.speaking ? keepThr : startThr);
-
-        if (!session.speaking) {
-          // learn the noise floor from non-voice frames
-          if (!voiced) session.noiseFloor = clamp(session.noiseFloor * 0.97 + rms * 0.03, 15, 300);
-
-          session.preroll.push(pcmChunk);
-          session.prerollMs += ms;
-          while (session.prerollMs > PREROLL_MS && session.preroll.length > 1) {
-            session.prerollMs -= bytesToMs(session.preroll.shift().length);
-          }
-
-          session.voicedRunMs = voiced ? session.voicedRunMs + ms : Math.max(0, session.voicedRunMs - ms);
-
-          const needed = audible || session.isProcessing ? BARGE_VOICED_MS : START_VOICED_MS;
-          if (session.voicedRunMs >= needed) {
-            session.speaking = true;
-            session.speechChunks = [...session.preroll];
-            session.speechMs = session.prerollMs;
-            session.voicedMs = session.voicedRunMs;
-            session.silenceMs = 0;
-            session.preroll = [];
-            session.prerollMs = 0;
-
-            // Caller started talking while AI was talking/thinking -> stop AI immediately
-            if (audible || session.isProcessing) triggerBargeIn();
-          }
-          return;
-        }
-
-        // currently capturing the caller's turn
-        session.speechChunks.push(pcmChunk);
-        session.speechMs += ms;
-        if (voiced) {
-          session.voicedMs += ms;
-          session.silenceMs = 0;
-        } else {
-          session.silenceMs += ms;
-        }
-
-        if (session.silenceMs >= ENDPOINT_MS || session.speechMs >= MAX_UTTERANCE_MS) {
-          finishUtterance();
-        }
-      };
+      let loggedFirstFrame = false;
 
       ws.on('message', async (raw) => {
         try {
@@ -454,7 +376,13 @@ export const initPlivoSocket = (wss) => {
           }
 
           if (msg.event === 'media' && msg.media?.payload) {
-            handleMediaFrame(Buffer.from(msg.media.payload, 'base64'));
+            const pcm = Buffer.from(msg.media.payload, 'base64');
+            if (!loggedFirstFrame) {
+              loggedFirstFrame = true;
+              console.log(`[Plivo][${callId}] first media frame: ${pcm.length} bytes (${bytesToMs(pcm.length)}ms)`);
+            }
+            // Raw 8 kHz s16le straight to AssemblyAI - no gain, no filter, no resampling.
+            stt.sendAudio(pcm);
           }
 
           if (msg.event === 'stop') {
