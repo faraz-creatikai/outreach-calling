@@ -51,7 +51,7 @@ const bakbakAdapter = {
     );
   },
 
-  async synthesize({ text, voiceId, language, model, speed = 1 }) {
+  async synthesize({ text, voiceId, language, model, speed = Number(process.env.BAKBAK_SPEED) || 1.05 }) {
     if (!process.env.BAKBAK_API_KEY) {
       throw new ApiError(500, 'Bakbak API key is not configured');
     }
@@ -169,4 +169,4 @@ export const resolveValidVoiceId = async (requestedId) => {
 
 export const synthesizeSpeech = async (params) => {
   return getProvider().synthesize(params);
-};
+};

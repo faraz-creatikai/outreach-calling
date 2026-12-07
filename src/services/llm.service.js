@@ -3,11 +3,15 @@ import ApiError from '../utils/ApiError.js';
 const SARVAM_BASE_URL = 'https://api.sarvam.ai/v2/chat/completions';
 const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 
+// Remove any <think>...</think> reasoning a model may leak into spoken text
+const stripThink = (t = '') =>
+  t.replace(/<think>[\s\S]*?<\/think>/g, '').replace(/<think>[\s\S]*$/, '').trim();
+
 export const generateSarvamReply = async ({
   messages,
   model = 'sarvam-105b-conversations',
-  temperature = 0.6,
-  maxTokens = 120,
+  temperature = 0.5,
+  maxTokens = 90,
 }) => {
   if (!process.env.SARVAM_API_KEY) {
     throw new ApiError(500, 'Sarvam API key is not configured');
@@ -34,7 +38,7 @@ export const generateSarvamReply = async ({
   }
 
   const data = await response.json();
-  const replyText = data.choices?.[0]?.message?.content?.trim() || '';
+  const replyText = stripThink(data.choices?.[0]?.message?.content || '');
   const usage = data.usage || { prompt_tokens: 0, completion_tokens: 0 };
 
   const costInr =
@@ -46,6 +50,112 @@ export const generateSarvamReply = async ({
     tokensUsed: (usage.prompt_tokens || 0) + (usage.completion_tokens || 0),
     costInr,
   };
+};
+
+
+// ============================================================================
+// STREAMING (voice calls): emits text deltas as the model generates them so TTS
+// can start on the first sentence instead of waiting for the whole reply.
+// Falls back to a normal request if the stream is unavailable.
+// ============================================================================
+export const generateSarvamReplyStream = async ({
+  messages,
+  model = 'sarvam-105b-conversations',
+  temperature = 0.5,
+  maxTokens = 90,
+  onDelta = () => {},
+  shouldAbort = () => false,
+}) => {
+  if (!process.env.SARVAM_API_KEY) {
+    throw new ApiError(500, 'Sarvam API key is not configured');
+  }
+
+  const controller = new AbortController();
+  let response;
+  try {
+    response = await fetch(SARVAM_BASE_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${process.env.SARVAM_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature,
+        max_tokens: maxTokens,
+        stream: true,
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    console.error('[Sarvam Stream Connect Error]:', err.message);
+  }
+
+  if (!response?.ok || !response.body) {
+    if (response) console.error('[Sarvam Stream Error]:', response.status, await response.text().catch(() => ''));
+    // Fallback: normal request, deliver as a single delta
+    const full = await generateSarvamReply({ messages, model, temperature, maxTokens });
+    if (full.text) onDelta(full.text);
+    return { ...full, finishReason: 'stop' };
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let raw = '';
+  let emitted = 0;
+  let finishReason = null;
+  let usage = null;
+
+  const emitVisible = () => {
+    const visible = stripThink(raw);
+    // never emit a half-open <think> block
+    if (visible.length > emitted) {
+      onDelta(visible.slice(emitted));
+      emitted = visible.length;
+    }
+  };
+
+  try {
+    for await (const chunk of response.body) {
+      if (shouldAbort()) {
+        controller.abort();
+        break;
+      }
+      buffer += decoder.decode(chunk, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+
+      for (const line of lines) {
+        const l = line.trim();
+        if (!l.startsWith('data:')) continue;
+        const payload = l.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        try {
+          const json = JSON.parse(payload);
+          const choice = json.choices?.[0];
+          const delta = choice?.delta?.content;
+          if (delta) {
+            raw += delta;
+            emitVisible();
+          }
+          if (choice?.finish_reason) finishReason = choice.finish_reason;
+          if (json.usage) usage = json.usage;
+        } catch {
+          /* ignore partial JSON */
+        }
+      }
+    }
+  } catch (err) {
+    if (err.name !== 'AbortError') console.error('[Sarvam Stream Read Error]:', err.message);
+  }
+
+  const text = stripThink(raw);
+  const promptTokens = usage?.prompt_tokens ?? Math.round(JSON.stringify(messages).length / 3);
+  const completionTokens = usage?.completion_tokens ?? Math.round(text.length / 3);
+  const costInr = (promptTokens / 1_000_000) * 10 + (completionTokens / 1_000_000) * 25;
+
+  return { text, finishReason, tokensUsed: promptTokens + completionTokens, costInr };
 };
 
 export const generateGeminiReply = async ({
@@ -119,3 +229,4 @@ export const generateGeminiReply = async ({
 
 // Active alias so call.socket.js only imports `generateReply`
 export const generateReply = generateSarvamReply;
+export const generateReplyStream = generateSarvamReplyStream;

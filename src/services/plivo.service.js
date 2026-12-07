@@ -49,13 +49,16 @@ export const placePlivoOutboundCall = async ({ callId, toPhone }) => {
   };
 };
 
+// Plivo-side noise suppression can swallow soft speakers; off by default (we do our own adaptive VAD + gain).
+const NOISE_CANCELLATION = process.env.PLIVO_NOISE_CANCELLATION === 'true' ? 'true' : 'false';
+
 export const buildPlivoStreamXml = ({ callId }) => {
   const wsUrl = PUBLIC_BASE_URL.replace(/^http/, 'ws') + `/ws/plivo?callId=${callId}`;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Record action="${PUBLIC_BASE_URL}/api/plivo/recording?callId=${callId}" method="POST" startOnDialAnswer="true" redirect="false" fileFormat="mp3" />
-  <Stream bidirectional="true" keepCallAlive="true" contentType="audio/x-l16;rate=8000" noiseCancellation="true">
+  <Stream bidirectional="true" keepCallAlive="true" contentType="audio/x-l16;rate=8000" noiseCancellation="${NOISE_CANCELLATION}">
     ${wsUrl}
   </Stream>
 </Response>`;
-};
+};
