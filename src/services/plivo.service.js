@@ -82,6 +82,7 @@ export const transferPlivoCall = async ({ callUuid, callId }) => {
     console.error('[Plivo Transfer Error]:', response.status, await response.text().catch(() => ''));
     throw new ApiError(502, 'Failed to transfer Plivo call');
   }
+  console.log(`[Plivo Transfer][${callId}] Plivo accepted transfer request (${response.status}) ${await response.text().catch(() => '')}`);
 };
 
 // Plivo-side noise suppression can swallow soft speakers; off by default (we do our own adaptive VAD + gain).

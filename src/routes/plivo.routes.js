@@ -50,13 +50,33 @@ router.all('/transfer', async (req, res) => {
     : null;
   const to = String(log?.agent?.transferNumber || '').replace(/[^\d+]/g, '');
 
+  const callerId = String(process.env.PLIVO_CALLER_ID || '').replace(/[^\d+]/g, '');
+  console.log(`[Plivo Transfer][${callId}] Plivo fetched /transfer | to=${to || 'NONE'} | callerId=${callerId || 'NONE'} | agentFound=${!!log?.agent}`);
+
   res.set('Content-Type', 'text/xml');
   if (!to) return res.send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
 
-  const callerId = String(process.env.PLIVO_CALLER_ID || '').replace(/[^\d+]/g, '');
+  // action = Plivo reports how the dial ended (answered / busy / failed ...) to /transfer-result
+  const actionUrl = `${process.env.PUBLIC_BASE_URL}/api/plivo/transfer-result?callId=${encodeURIComponent(callId)}`;
   res.send(
-    `<?xml version="1.0" encoding="UTF-8"?><Response><Dial${callerId ? ` callerId="${callerId}"` : ''} timeout="30"><Number>${to}</Number></Dial></Response>`
+    `<?xml version="1.0" encoding="UTF-8"?><Response><Dial${callerId ? ` callerId="${callerId}"` : ''} timeout="30" action="${actionUrl}" method="POST"><Number>${to}</Number></Dial></Response>`
   );
+});
+
+// 1c. Plivo reports the outcome of the transfer dial here. Logs the real reason when a transfer fails
+// and records it on the call log so it shows in the CRM.
+router.post('/transfer-result', async (req, res) => {
+  const callId = String(req.query.callId || '');
+  const { DialStatus, DialHangupCause, DialHangupCauseName, DialHangupCauseCode, DialBLegStatus } = req.body || {};
+  console.log(`[Plivo Transfer][${callId}] dial result: status=${DialStatus} cause=${DialHangupCauseName || DialHangupCause} code=${DialHangupCauseCode} bleg=${DialBLegStatus}`);
+
+  if (callId && DialStatus && String(DialStatus).toLowerCase() !== 'completed') {
+    await prisma.outreachCallLog
+      .update({ where: { id: callId }, data: { notes: `Transfer FAILED: ${DialStatus} (${DialHangupCauseName || DialHangupCause || 'unknown'})` } })
+      .catch(() => {});
+  }
+  res.set('Content-Type', 'text/xml');
+  res.send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
 });
 
 // 2. Plivo posts the MP3 recording URL here (called twice: at start, and again when the file is ready)
