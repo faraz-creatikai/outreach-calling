@@ -2,6 +2,42 @@ import prisma from '../config/prisma.js';
 import ApiError from '../utils/ApiError.js';
 import { listVoices, resolveValidVoiceId } from '../services/tts.service.js';
 
+// ---- optional call-control fields (blank / null = off) ----
+const blank = (v) => v === undefined || v === null || String(v).trim() === '';
+
+const cleanSeconds = (v, label, min) => {
+  if (blank(v)) return null;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < min) throw new ApiError(400, `${label} must be a whole number of seconds (minimum ${min})`);
+  return n;
+};
+
+const cleanPhone = (v) => {
+  if (blank(v)) return null;
+  const n = String(v).replace(/[\s()-]/g, '');
+  if (!/^\+?\d{8,15}$/.test(n)) {
+    throw new ApiError(400, 'transferNumber must be a valid phone number with country code, e.g. +919876543210');
+  }
+  return n;
+};
+
+// Merge what the client sent with what is already stored, then validate the combination.
+const resolveCallControl = (body, existing = {}) => {
+  const pick = (key, clean) => (body[key] !== undefined ? clean(body[key]) : existing[key] ?? null);
+  const out = {
+    maxCallDurationSec: pick('maxCallDurationSec', (v) => cleanSeconds(v, 'maxCallDurationSec', 10)),
+    transferNumber: pick('transferNumber', cleanPhone),
+    transferAfterSec: pick('transferAfterSec', (v) => cleanSeconds(v, 'transferAfterSec', 5)),
+  };
+  if (out.transferAfterSec !== null && !out.transferNumber) {
+    throw new ApiError(400, 'transferAfterSec needs a transferNumber');
+  }
+  if (out.transferAfterSec !== null && out.maxCallDurationSec !== null && out.transferAfterSec >= out.maxCallDurationSec) {
+    throw new ApiError(400, 'transferAfterSec must be smaller than maxCallDurationSec, otherwise the call is cut before it transfers');
+  }
+  return out;
+};
+
 export const listAgentVoices = async (_req, res, next) => {
   try {
     const voices = await listVoices();
@@ -29,6 +65,7 @@ export const createAgent = async (req, res, next) => {
     }
 
     const validVoiceId = await resolveValidVoiceId(ttsVoiceId);
+    const callControl = resolveCallControl(req.body);
 
     const agent = await prisma.outreachVoiceAgent.create({
       data: {
@@ -41,6 +78,7 @@ export const createAgent = async (req, res, next) => {
         greetingMessage: greetingMessage?.trim() || null,
         llmModel: llmModel || 'sarvam-105b-conversations',
         ttsVoiceId: validVoiceId,
+        ...callControl,
       },
     });
 
@@ -83,6 +121,7 @@ export const updateAgent = async (req, res, next) => {
 
     const validVoiceId =
       ttsVoiceId !== undefined ? await resolveValidVoiceId(ttsVoiceId) : undefined;
+    const callControl = resolveCallControl(req.body, existing);
 
     const agent = await prisma.outreachVoiceAgent.update({
       where: { id: existing.id },
@@ -94,6 +133,7 @@ export const updateAgent = async (req, res, next) => {
         ...(llmModel !== undefined && { llmModel: llmModel || 'sarvam-105b-conversations' }),
         ...(validVoiceId !== undefined && { ttsVoiceId: validVoiceId }),
         ...(isActive !== undefined && { isActive: Boolean(isActive) }),
+        ...callControl,
       },
     });
 

@@ -70,6 +70,11 @@ model OutreachVoiceAgent {
   ttsVoiceId String  @default("saanvi")
   isActive   Boolean @default(true)
 
+  // --- optional call control (all nullable = feature off) ---
+  maxCallDurationSec Int? // hard auto-cut: after this many seconds the agent says goodbye and the call is hung up
+  transferNumber     String? // E.164 number a call can be transferred to (by script or by timer)
+  transferAfterSec   Int? // auto-transfer to transferNumber after this many seconds (breaks the script)
+
   callLogs OutreachCallLog[]
 
   createdAt DateTime @default(now())

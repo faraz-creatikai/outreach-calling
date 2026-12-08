@@ -49,6 +49,41 @@ export const placePlivoOutboundCall = async ({ callId, toPhone }) => {
   };
 };
 
+const callUrl = (callUuid) =>
+  `https://api.plivo.com/v1/Account/${PLIVO_AUTH_ID}/Call/${encodeURIComponent(callUuid)}/`;
+
+// Hang up a live call (Plivo: DELETE /Call/{uuid}/). 404 = already ended, which is fine.
+export const hangupPlivoCall = async (callUuid) => {
+  if (!callUuid) throw new ApiError(400, 'Missing Plivo call UUID');
+  const response = await fetch(callUrl(callUuid), {
+    method: 'DELETE',
+    headers: { Authorization: getAuthHeader() },
+  });
+  if (!response.ok && response.status !== 404) {
+    console.error('[Plivo Hangup Error]:', response.status, await response.text().catch(() => ''));
+    throw new ApiError(502, 'Failed to hang up Plivo call');
+  }
+};
+
+// Transfer a live call (Plivo: POST /Call/{uuid}/ with legs=aleg + aleg_url).
+// Plivo fetches /api/plivo/transfer, which answers with <Dial> to the agent's transferNumber.
+export const transferPlivoCall = async ({ callUuid, callId }) => {
+  if (!callUuid) throw new ApiError(400, 'Missing Plivo call UUID');
+  const response = await fetch(callUrl(callUuid), {
+    method: 'POST',
+    headers: { Authorization: getAuthHeader(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      legs: 'aleg',
+      aleg_url: `${PUBLIC_BASE_URL}/api/plivo/transfer?callId=${encodeURIComponent(callId)}`,
+      aleg_method: 'POST',
+    }),
+  });
+  if (!response.ok) {
+    console.error('[Plivo Transfer Error]:', response.status, await response.text().catch(() => ''));
+    throw new ApiError(502, 'Failed to transfer Plivo call');
+  }
+};
+
 // Plivo-side noise suppression can swallow soft speakers; off by default (we do our own adaptive VAD + gain).
 const NOISE_CANCELLATION = process.env.PLIVO_NOISE_CANCELLATION === 'true' ? 'true' : 'false';
 

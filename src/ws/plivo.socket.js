@@ -5,6 +5,7 @@ import {
   buildSttPrompt,
   estimateSttCostInr,
 } from '../services/assemblyai-stream.service.js';
+import { hangupPlivoCall, transferPlivoCall } from '../services/plivo.service.js';
 import { generateReplyStream } from '../services/llm.service.js';
 import { synthesizeSpeech } from '../services/tts.service.js';
 
@@ -15,20 +16,60 @@ const plivoSessions = new Map();
 // ============================================================================
 const num = (v, d) => (Number.isFinite(Number(v)) && v !== undefined && v !== '' ? Number(v) : d);
 
-const MAX_SENTENCES = num(process.env.REPLY_MAX_SENTENCES, 2); // hard cap on AI turn length
-const LLM_MAX_TOKENS = num(process.env.LLM_MAX_TOKENS, 110);
-const HISTORY_MESSAGES = 14; // keep prompt small = faster LLM
+const MAX_SENTENCES = num(process.env.REPLY_MAX_SENTENCES, 5); // safety cap only; the agent script decides the real length
+const LLM_MAX_TOKENS = num(process.env.LLM_MAX_TOKENS, 320);
+const HISTORY_MESSAGES = 24; // enough memory to follow the script and not repeat questions
 
+// Light, voice-only formatting notes. The AGENT SCRIPT ABOVE IS THE AUTHORITY on what to say, what to ask,
+// how much to explain and when to end the call. These notes must never shorten or override it.
 const VOICE_RULES = `
 
-[LIVE PHONE CALL RULES - HIGHEST PRIORITY]
-- You are speaking on a phone call. Reply in 1 short sentence, maximum 2. Keep it under 25 words total.
-- Ask only ONE question at a time, then stop and wait for the caller.
-- No lists, no markdown, no emojis, no long explanations, no repeating what the caller said.
-- Never repeat your introduction or greeting. Answer what was asked, directly.
-- Speak in the caller's language (Hinglish / Hindi / English), simple everyday words.
-- If the caller says something short (haan, ok, theek hai), just continue naturally with one short line.
-- If the caller wants to end the call or is not interested, politely say goodbye in one line.`;
+[PHONE CALL DELIVERY NOTES]
+Everything in the agent instructions above is your script and takes priority: follow its goal, flow, questions, tone and details exactly.
+These notes only adapt that script for a live phone call:
+- Your words are spoken aloud, so write plain speech: no lists, markdown, emojis or symbols.
+- Be natural and conversational. Answer the caller's question fully and helpfully, then move the script forward with your next question. Use as many sentences as the situation needs (usually 2 to 4); do not cut yourself short.
+- Ask one question at a time, then wait for the caller.
+- Follow the script's flow: acknowledge what the caller said, share the relevant detail, then ask the next question. Do not repeat your introduction or questions already answered.
+- Reply in the caller's language (Hinglish / Hindi / English) with simple everyday words.
+- If the caller is not interested or wants to end the call, close politely.`;
+
+// Control tokens the AI may put at the END of a reply (spoken text never contains them)
+const CONTROL_RE = /\[\s*(END_CALL|TRANSFER_CALL)\s*\]/gi;
+const stripControl = (text) => {
+  let action = null;
+  const clean = text.replace(CONTROL_RE, (_, t) => {
+    if (!action || t.toUpperCase() === 'TRANSFER_CALL') action = t.toUpperCase() === 'TRANSFER_CALL' ? 'TRANSFER' : 'END';
+    return '';
+  });
+  return { text: clean, action };
+};
+
+const buildControlRules = ({ hasTransfer }) => `
+
+[CALL CONTROL]
+- Every turn you can see [CALL CLOCK] with the elapsed call time. If the script gives a time limit or says when to end the call, follow it using that clock.
+- To END the call: say your polite closing line, then put the exact token [END_CALL] at the very end of that same reply. Use it only when the call is really finished (goal done, caller not interested or asks to stop, or the script's time is reached).
+${
+  hasTransfer
+    ? '- To TRANSFER the call to a human: say one short line telling the caller you are connecting them, then put the exact token [TRANSFER_CALL] at the very end of that reply. Use it when the script says to transfer, or the caller asks for a human / team member.'
+    : '- Call transfer is NOT available on this call. Never use [TRANSFER_CALL]; if the caller asks for a human, say politely that the team will call them back.'
+}
+- Never say, explain or mention these tokens. Never use them in the middle of normal conversation.`;
+
+const FAREWELL = {
+  hi: 'Aapka bahut dhanyavaad, aapne apna samay diya. Hum aapse jaldi hi dobara baat karenge. Namaste!',
+  en: 'Thank you so much for your time. We will be in touch soon. Goodbye!',
+};
+const HANDOFF = {
+  hi: 'Main aapko abhi hamari team ke ek member se connect kar rahi hoon, kripya line par bane rahiye.',
+  en: "I'm connecting you to one of our team members now, please stay on the line.",
+};
+const HANDOFF_FAILED = {
+  hi: 'Maaf kijiye, abhi transfer nahi ho paya. Hamari team aapko jaldi call karegi.',
+  en: "Sorry, I couldn't transfer you right now. Our team will call you back shortly.",
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const STT_DOWN_APOLOGY = {
   hi: 'Sorry, abhi hamare system mein thodi technical problem aa gayi hai. Hum aapko thodi der baad call karte hain. Dhanyavaad!',
@@ -92,7 +133,10 @@ export const initPlivoSocket = (wss) => {
       const basePrompt =
         callLog.agent?.systemPrompt ||
         'You are a helpful calling assistant speaking natural conversational Hinglish.';
-      const systemPrompt = basePrompt + VOICE_RULES;
+      const transferNumber = callLog.agent?.transferNumber || null;
+      const maxCallDurationSec = callLog.agent?.maxCallDurationSec || null;
+      const transferAfterSec = transferNumber ? callLog.agent?.transferAfterSec || null : null;
+      const systemPrompt = basePrompt + VOICE_RULES + buildControlRules({ hasTransfer: !!transferNumber });
       const greeting =
         callLog.agent?.greetingMessage ||
         'Namaste! Main AI assistant bol rahi hoon, kya aap se 2 minute baat ho sakti hai?';
@@ -110,6 +154,9 @@ export const initPlivoSocket = (wss) => {
         totalCostInr: 0,
 
         stt: null, // AssemblyAI streaming session (one per call)
+        finishing: false, // a hang-up / transfer is in progress: ignore new caller turns
+        endReason: null,
+        timers: [],
         closing: false, // true once the call is ending: finals are only appended to the transcript
         sttDown: false,
 
@@ -162,7 +209,13 @@ export const initPlivoSocket = (wss) => {
 
       const getContext = () => {
         const [sys, ...rest] = session.messages;
-        return [sys, ...rest.slice(-HISTORY_MESSAGES)];
+        const el = Math.round((Date.now() - session.startedAt) / 1000);
+        let clock = `\n\n[CALL CLOCK] Elapsed call time: ${Math.floor(el / 60)} min ${el % 60} sec.`;
+        if (maxCallDurationSec) {
+          const left = Math.max(0, maxCallDurationSec - el);
+          clock += ` The call is automatically cut in ${left} seconds - wrap up politely before that.`;
+        }
+        return [{ role: 'system', content: sys.content + clock }, ...rest.slice(-HISTORY_MESSAGES)];
       };
 
       // ----- speaking: TTS runs in parallel per sentence, playback stays in order -----
@@ -233,6 +286,61 @@ export const initPlivoSocket = (wss) => {
         await speaker.done();
       };
 
+      // ----- call control: hang up / transfer -----
+      const getCallUuid = async () => {
+        if (callLog.externalCallId) return callLog.externalCallId;
+        const fresh = await prisma.outreachCallLog
+          .findUnique({ where: { id: callId }, select: { externalCallId: true } })
+          .catch(() => null);
+        return fresh?.externalCallId || null;
+      };
+
+      // let the audio already sent to the phone finish playing before we act
+      const waitForPlayback = () => sleep(Math.max(0, session.playingUntil - Date.now()) + 700);
+
+      const doEndCall = async (reason) => {
+        if (session.closing) return;
+        session.finishing = true;
+        session.endReason = reason;
+        console.log(`[Plivo][${callId}] ending call (${reason})`);
+        try {
+          await hangupPlivoCall(await getCallUuid());
+        } catch (e) {
+          console.error('[Plivo End Call Error]:', e.message || e);
+        }
+      };
+
+      const doTransfer = async (reason) => {
+        if (session.closing || !transferNumber) return;
+        session.finishing = true;
+        console.log(`[Plivo][${callId}] transferring call to ${transferNumber} (${reason})`);
+        try {
+          await transferPlivoCall({ callUuid: await getCallUuid(), callId });
+          session.endReason = `Transferred to ${transferNumber} (${reason})`;
+        } catch (e) {
+          console.error('[Plivo Transfer Error]:', e.message || e);
+          session.finishing = false; // transfer failed: stay on the call
+          await speakText(HANDOFF_FAILED[session.sttLanguage] || HANDOFF_FAILED.hi).catch(() => {});
+        }
+      };
+
+      // Timer-driven (these are the "priority" settings from the agent form)
+      const runTimedAction = async (kind) => {
+        if (session.closing || session.finishing) return;
+        session.finishing = true; // stop reacting to the caller while we wrap up
+        triggerBargeIn(); // cut whatever the AI is saying / generating
+        const lang = session.sttLanguage;
+        await speakText(kind === 'transfer' ? HANDOFF[lang] || HANDOFF.hi : FAREWELL[lang] || FAREWELL.hi).catch(() => {});
+        await waitForPlayback();
+        if (session.closing) return;
+        if (kind === 'transfer') {
+          session.finishing = false; // let doTransfer manage the flag (and recover on failure)
+          await doTransfer(`auto after ${transferAfterSec}s`);
+        } else {
+          await doEndCall(`Auto-cut: max call duration ${maxCallDurationSec}s reached`);
+        }
+      };
+
       // ----- one caller turn: final transcript -> LLM (streaming) -> TTS (per sentence) -----
       const processCallerTurn = async (userText, turnInfo) => {
         const turn = ++session.turn;
@@ -249,6 +357,7 @@ export const initPlivoSocket = (wss) => {
           let pending = '';
           let stopQueueing = false;
           let firstSentenceAt = 0;
+          let action = null; // 'END' | 'TRANSFER' requested by the script/AI
 
           const queueSentence = (s) => {
             if (stopQueueing || !s) return;
@@ -268,6 +377,9 @@ export const initPlivoSocket = (wss) => {
             onDelta: (delta) => {
               if (stopQueueing || gen !== session.speechGeneration) return;
               pending += delta;
+              const found = stripControl(pending); // remove [END_CALL] / [TRANSFER_CALL] before anything is spoken
+              pending = found.text;
+              if (found.action) action = found.action;
               let cut;
               while (!stopQueueing && (cut = takeSentence(pending))) {
                 pending = cut.rest;
@@ -278,13 +390,29 @@ export const initPlivoSocket = (wss) => {
           session.totalCostInr += llm.costInr || 0;
 
           // flush the tail (skip a sentence cut off mid-way by the token limit)
-          const tail = pending.trim();
+          const tailFound = stripControl(pending);
+          if (tailFound.action) action = tailFound.action;
+          const tail = tailFound.text.trim();
           if (tail && !stopQueueing && gen === session.speechGeneration) {
             const cutOff = llm.finishReason === 'length' && !/[.!?।]$/.test(tail) && speaker.count() > 0;
             if (!cutOff) queueSentence(tail);
           }
 
           await speaker.done();
+
+          // Script/AI asked to end or transfer: act only after the closing line has finished playing,
+          // and only if the caller did not interrupt in the meantime.
+          if (action && !session.finishing && gen === session.speechGeneration) {
+            if (action === 'TRANSFER' && !transferNumber) {
+              console.log(`[Plivo][${callId}] AI asked to transfer but no transfer number is set - ignored`);
+            } else {
+              await waitForPlayback();
+              if (gen === session.speechGeneration) {
+                if (action === 'TRANSFER') await doTransfer('script');
+                else await doEndCall('Ended by script');
+              }
+            }
+          }
         } catch (err) {
           console.error('[Plivo Turn Error]:', err);
         } finally {
@@ -310,7 +438,7 @@ export const initPlivoSocket = (wss) => {
       // Caller started talking. AssemblyAI only emits this once the model has produced real words
       // (noise alone does not trigger it), which the docs call a reliable barge-in signal.
       stt.on('speech_started', () => {
-        if (session.closing) return;
+        if (session.closing || session.finishing) return;
         if (isAiAudible() || session.isProcessing) triggerBargeIn();
       });
 
@@ -318,8 +446,8 @@ export const initPlivoSocket = (wss) => {
         const text = turnInfo.text;
         if (!text || !/[\p{L}\p{N}]/u.test(text)) return; // empty / punctuation-only final: ignore
 
-        if (session.closing) {
-          // call is over: keep the words in the transcript, but do not trigger an AI reply
+        if (session.closing || session.finishing) {
+          // call is over / wrapping up: keep the words in the transcript, but do not trigger an AI reply
           session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
           return;
         }
@@ -343,6 +471,7 @@ export const initPlivoSocket = (wss) => {
         if (!s) return;
         plivoSessions.delete(callId);
         s.closing = true;
+        s.timers.forEach(clearTimeout);
 
         // Terminate the STT session and WAIT for its final turn: if the caller hung up mid-sentence,
         // that last (formatted) transcript is delivered during Terminate. Also stops STT billing.
@@ -358,6 +487,7 @@ export const initPlivoSocket = (wss) => {
               status: 'COMPLETED',
               durationSec,
               transcript: s.transcript,
+              ...(s.endReason && { notes: s.endReason }),
               estimatedCostInr: Number(s.totalCostInr.toFixed(6)),
             },
           })
@@ -372,6 +502,13 @@ export const initPlivoSocket = (wss) => {
 
           if (msg.event === 'start') {
             session.streamId = msg.start?.streamId || msg.streamId || null;
+            // Optional timers from the agent settings (clock starts when the call connects)
+            if (maxCallDurationSec) {
+              session.timers.push(setTimeout(() => runTimedAction('end').catch((e) => console.error('[Plivo Timed Action Error]:', e)), maxCallDurationSec * 1000));
+            }
+            if (transferAfterSec) {
+              session.timers.push(setTimeout(() => runTimedAction('transfer').catch((e) => console.error('[Plivo Timed Action Error]:', e)), transferAfterSec * 1000));
+            }
             await speakText(greeting);
           }
 

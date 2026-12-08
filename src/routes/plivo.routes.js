@@ -41,6 +41,24 @@ router.post('/answer', async (req, res) => {
   res.send(buildPlivoStreamXml({ callId }));
 });
 
+// 1b. Plivo fetches this when we transfer a live call. The number comes from the AGENT in the DB
+// (never from the URL), so this endpoint cannot be abused to dial arbitrary numbers.
+router.all('/transfer', async (req, res) => {
+  const callId = String(req.query.callId || '');
+  const log = callId
+    ? await prisma.outreachCallLog.findUnique({ where: { id: callId }, include: { agent: true } }).catch(() => null)
+    : null;
+  const to = String(log?.agent?.transferNumber || '').replace(/[^\d+]/g, '');
+
+  res.set('Content-Type', 'text/xml');
+  if (!to) return res.send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
+
+  const callerId = String(process.env.PLIVO_CALLER_ID || '').replace(/[^\d+]/g, '');
+  res.send(
+    `<?xml version="1.0" encoding="UTF-8"?><Response><Dial${callerId ? ` callerId="${callerId}"` : ''} timeout="30"><Number>${to}</Number></Dial></Response>`
+  );
+});
+
 // 2. Plivo posts the MP3 recording URL here (called twice: at start, and again when the file is ready)
 router.post('/recording', async (req, res) => {
   const callId = String(req.query.callId || '');

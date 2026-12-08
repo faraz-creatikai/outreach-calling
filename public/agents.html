@@ -73,9 +73,28 @@
           <input type="text" id="aGreeting" placeholder="Namaste! Main Priya bol rahi hoon CreatikAI se, kya aap se 2 minute baat ho sakti hai?" />
         </div>
 
+        <div class="two-col">
+          <div class="field">
+            <label for="aMaxDuration">Auto-cut call after (seconds) - optional</label>
+            <input type="number" id="aMaxDuration" min="10" step="1" placeholder="e.g. 180  (empty = no time limit)" />
+            <div style="color: #94a3b8; font-size: 0.78rem; margin-top: 4px;">Hard limit, always wins. The agent says a short goodbye, then the call is cut. Leave empty to let the script decide (e.g. "end the call after 3 minutes").</div>
+          </div>
+          <div class="field">
+            <label for="aTransferNumber">Transfer number - optional</label>
+            <input type="tel" id="aTransferNumber" placeholder="+919876543210" />
+            <div style="color: #94a3b8; font-size: 0.78rem; margin-top: 4px;">With country code. The script can say when to transfer (e.g. "if the caller wants to book a visit, transfer the call").</div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="aTransferAfter">Auto-transfer after (seconds) - optional</label>
+          <input type="number" id="aTransferAfter" min="5" step="1" placeholder="e.g. 90  (empty = only when the script says so)" />
+          <div style="color: #94a3b8; font-size: 0.78rem; margin-top: 4px;">Needs a transfer number. Breaks the script at this time and connects the caller to the transfer number. Must be smaller than the auto-cut time.</div>
+        </div>
+
         <div class="field">
           <label for="aPrompt">System Prompt (Persona & Call Rules)</label>
-          <textarea id="aPrompt" rows="4" placeholder="You are Priya, a friendly real estate advisor speaking everyday conversational Hinglish. Keep answers short (1-2 sentences)..." required></textarea>
+          <textarea id="aPrompt" rows="4" placeholder="You are Priya, a friendly real estate advisor speaking everyday conversational Hinglish. Follow this call flow: introduce yourself, understand the need, share details, ask about budget and timeline, then close politely..." required></textarea>
         </div>
 
         <div class="actions">
@@ -217,6 +236,9 @@
       }
       document.getElementById('aGreeting').value = agent.greetingMessage || '';
       document.getElementById('aPrompt').value = agent.systemPrompt;
+      document.getElementById('aMaxDuration').value = agent.maxCallDurationSec ?? '';
+      document.getElementById('aTransferNumber').value = agent.transferNumber || '';
+      document.getElementById('aTransferAfter').value = agent.transferAfterSec ?? '';
       document.getElementById('formHeading').textContent = `Edit Agent: ${agent.name}`;
       document.getElementById('saveBtn').textContent = 'Save Changes';
       document.getElementById('cancelEditBtn').style.display = 'inline-block';
@@ -249,6 +271,10 @@
         llmModel: document.getElementById('aModel').value,
         greetingMessage: document.getElementById('aGreeting').value,
         systemPrompt: document.getElementById('aPrompt').value,
+        // empty field = feature off (null clears a previously saved value)
+        maxCallDurationSec: document.getElementById('aMaxDuration').value || null,
+        transferNumber: document.getElementById('aTransferNumber').value.trim() || null,
+        transferAfterSec: document.getElementById('aTransferAfter').value || null,
       };
 
       const url = editId ? `/api/agents/${editId}` : '/api/agents';
