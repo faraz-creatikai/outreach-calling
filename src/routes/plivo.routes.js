@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import prisma from '../config/prisma.js';
+import { pendingTransfers } from '../services/transferState.js';
 import { buildPlivoStreamXml } from '../services/plivo.service.js';
 
 const router = Router();
@@ -44,6 +45,17 @@ router.post('/answer', async (req, res) => {
 // 1b. Plivo fetches this when we transfer a live call. The number comes from the AGENT in the DB
 // (never from the URL), so this endpoint cannot be abused to dial arbitrary numbers.
 router.all('/transfer', async (req, res) => {
+  // Plivo reaches this <Redirect> every time a stream ends. Only dial out if WE asked for a transfer.
+  {
+    const cid = String(req.query.callId || '');
+    const wanted = pendingTransfers.has(cid);
+    console.log(`[Plivo Transfer][${cid}] after-stream redirect fetched | transferRequested=${wanted}`);
+    if (!wanted) {
+      res.set('Content-Type', 'text/xml');
+      return res.send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
+    }
+    setTimeout(() => pendingTransfers.delete(cid), 120000);
+  }
   const callId = String(req.query.callId || '');
   const log = callId
     ? await prisma.outreachCallLog.findUnique({ where: { id: callId }, include: { agent: true } }).catch(() => null)

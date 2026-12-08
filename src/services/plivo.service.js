@@ -97,5 +97,6 @@ export const buildPlivoStreamXml = ({ callId }) => {
   <Stream bidirectional="true" keepCallAlive="true" contentType="audio/x-l16;rate=8000" noiseCancellation="${NOISE_CANCELLATION}">
     ${wsUrl}
   </Stream>
+  <Redirect method="POST">${PUBLIC_BASE_URL}/api/plivo/transfer?callId=${callId}</Redirect>
 </Response>`;
 };

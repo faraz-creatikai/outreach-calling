@@ -6,6 +6,7 @@ import {
   estimateSttCostInr,
 } from '../services/assemblyai-stream.service.js';
 import { hangupPlivoCall, transferPlivoCall } from '../services/plivo.service.js';
+import { pendingTransfers } from '../services/transferState.js';
 import { generateReplyStream } from '../services/llm.service.js';
 import { synthesizeSpeech } from '../services/tts.service.js';
 
@@ -315,7 +316,11 @@ export const initPlivoSocket = (wss) => {
         session.finishing = true;
         console.log(`[Plivo][${callId}] transferring call to ${transferNumber} (${reason})`);
         try {
-          await transferPlivoCall({ callUuid: await getCallUuid(), callId });
+          // Plivo only continues the XML (our <Redirect> -> <Dial>) after the stream disconnects,
+          // so flag the transfer, then close our side of the stream.
+          pendingTransfers.add(callId);
+          session.endReason = `Transferred to ${transferNumber} (${reason})`;
+          setTimeout(() => { try { ws.close(); } catch (_) {} }, 300);
           session.endReason = `Transferred to ${transferNumber} (${reason})`;
         } catch (e) {
           console.error('[Plivo Transfer Error]:', e.message || e);
