@@ -72,6 +72,18 @@ const HANDOFF_FAILED = {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// ----- barge-in filter -----
+// Short acknowledgements ("haan", "hmm", "ok", "ji"...) must NOT make the AI stop talking.
+// The AI is only interrupted when the caller says at least BARGE_IN_MIN_WORDS real words.
+const BACKCHANNEL = new Set([
+  'haan', 'han', 'ha', 'haa', 'hmm', 'hm', 'hmmm', 'mm', 'mhm', 'ok', 'okay', 'accha', 'acha', 'achha',
+  'theek', 'thik', 'ji', 'jee', 'yes', 'yeah', 'yep', 'right', 'sure', 'hello', 'oh', 'uh', 'um', 'ah',
+  'हाँ', 'हां', 'हम्म', 'जी', 'ठीक', 'अच्छा', 'ओके', 'हैलो', 'हेलो', 'हूँ', 'हम', 'ओह', 'अच्छा',
+]);
+const BARGE_IN_MIN_WORDS = Math.max(1, Number(process.env.BARGE_IN_MIN_WORDS) || 2);
+const realWords = (text) =>
+  (String(text || '').toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) || []).filter((w) => !BACKCHANNEL.has(w));
+
 const STT_DOWN_APOLOGY = {
   hi: 'Sorry, abhi hamare system mein thodi technical problem aa gayi hai. Hum aapko thodi der baad call karte hain. Dhanyavaad!',
   en: "Sorry, we're having a technical problem on our side. We'll call you back shortly. Thank you!",
@@ -442,18 +454,34 @@ export const initPlivoSocket = (wss) => {
 
       // Caller started talking. AssemblyAI only emits this once the model has produced real words
       // (noise alone does not trigger it), which the docs call a reliable barge-in signal.
-      stt.on('speech_started', () => {
-        if (session.closing || session.finishing) return;
-        if (isAiAudible() || session.isProcessing) triggerBargeIn();
+      // It no longer stops the AI by itself: a lone "haan"/"hmm" should not kill the AI mid-sentence.
+      // Barge-in now happens on the partial transcript, once the caller has said real words (see below).
+      let bargeLatched = false; // one barge-in per caller utterance
+      stt.on('speech_started', () => {});
+
+      stt.on('partial', (turnInfo) => {
+        if (session.closing || session.finishing || bargeLatched) return;
+        if (!(isAiAudible() || session.isProcessing)) return;
+        if (realWords(turnInfo.text).length >= BARGE_IN_MIN_WORDS) {
+          bargeLatched = true;
+          triggerBargeIn();
+        }
       });
 
       stt.on('final', (turnInfo) => {
+        bargeLatched = false; // utterance finished: allow the next interruption
         const text = turnInfo.text;
         if (!text || !/[\p{L}\p{N}]/u.test(text)) return; // empty / punctuation-only final: ignore
 
         if (session.closing || session.finishing) {
           // call is over / wrapping up: keep the words in the transcript, but do not trigger an AI reply
           session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
+          return;
+        }
+        // Only a backchannel ("haan", "hmm", "ok") while the AI is still talking/thinking: keep the AI going.
+        if (realWords(text).length === 0 && (isAiAudible() || session.isProcessing)) {
+          session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
+          console.log(`[Plivo][${callId}] backchannel ignored: "${text}"`);
           return;
         }
         processCallerTurn(text, turnInfo).catch((e) => console.error('[Plivo Turn Error]:', e));
