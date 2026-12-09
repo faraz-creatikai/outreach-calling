@@ -18,6 +18,8 @@ const plivoSessions = new Map();
 const num = (v, d) => (Number.isFinite(Number(v)) && v !== undefined && v !== '' ? Number(v) : d);
 
 const MAX_SENTENCES = num(process.env.REPLY_MAX_SENTENCES, 5); // safety cap only; the agent script decides the real length
+const OPENING_REPEAT_AFTER_MS = num(process.env.OPENING_REPEAT_AFTER_SEC, 5) * 1000; // silence after the opening line before it is said again (0 = off)
+const OPENING_MAX_REPEATS = num(process.env.OPENING_MAX_REPEATS, 1);
 const LOW_CONFIDENCE = num(process.env.STT_LOW_CONFIDENCE, 0.6); // below this the LLM is told the transcript may be wrong
 const STOP_AFTER_QUESTION = process.env.STOP_AFTER_QUESTION === 'true'; // OFF by default: never cuts what the prompt wants said
 const SENTENCE_MIN_CHARS = Math.max(6, num(process.env.SENTENCE_MIN_CHARS, 14)); // shorter pieces are merged with the next sentence
@@ -284,6 +286,7 @@ export const initPlivoSocket = (wss) => {
         transcript: [],
         totalCostInr: 0,
         sttNote: '', // per-turn hint when the last transcript looks unreliable
+        lastCallerActivityAt: 0, // last time the caller was heard talking (speech start / partial / final)
         lastCallerNorm: '', // previous caller transcript (normalised), to spot an STT that is stuck on one word
 
         stt: null, // AssemblyAI streaming session (one per call)
@@ -472,6 +475,37 @@ export const initPlivoSocket = (wss) => {
           return;
         }
         await speaker.done();
+      };
+
+      // Caller silent after the opening line: say the opening again instead of leaving dead air.
+      // Uses the tenant's own opening (the configured greeting, or the line the LLM generated from their prompt).
+      // Only before the conversation has started (no caller turn processed yet); a caller who is already talking is never talked over.
+      let openingRepeats = 0;
+      const armOpeningRepeat = () => {
+        if (OPENING_REPEAT_AFTER_MS <= 0 || openingRepeats >= OPENING_MAX_REPEATS) return;
+        const wait = Math.max(0, session.playingUntil - Date.now()) + OPENING_REPEAT_AFTER_MS;
+        const timer = setTimeout(async () => {
+          try {
+            if (session.closing || session.finishing || session.turn > 0 || session.isProcessing) return;
+            // AI still talking, or the caller is talking right now: check again shortly
+            if (isAiAudible() || Date.now() - session.lastCallerActivityAt < 2500) {
+              const retry = setTimeout(armOpeningRepeat, 1500);
+              session.timers.push(retry);
+              return;
+            }
+            const text = greeting || session.messages.find((m) => m.role === 'assistant')?.content || '';
+            if (!text) return;
+            openingRepeats += 1;
+            console.log(`[Plivo][${callId}] caller silent after opening, repeating it (${openingRepeats}/${OPENING_MAX_REPEATS})`);
+            // keep the history clean: the repeat joins the opening's assistant message instead of making a second one
+            session.lastAssistant = { ...session.lastAssistant, replyId: session.replySeq + 1 };
+            await speakText(text);
+            armOpeningRepeat();
+          } catch (e) {
+            console.error('[Plivo Opening Repeat Error]:', e.message || e);
+          }
+        }, wait);
+        session.timers.push(timer);
       };
 
       // ----- call control: hang up / transfer -----
@@ -668,9 +702,12 @@ export const initPlivoSocket = (wss) => {
       // It no longer stops the AI by itself: a lone "haan"/"hmm" should not kill the AI mid-sentence.
       // Barge-in now happens on the partial transcript, once the caller has said real words (see below).
       let bargeLatched = false; // one barge-in per caller utterance
-      stt.on('speech_started', () => {});
+      stt.on('speech_started', () => {
+        session.lastCallerActivityAt = Date.now();
+      });
 
       stt.on('partial', (turnInfo) => {
+        session.lastCallerActivityAt = Date.now();
         if (session.closing || session.finishing || bargeLatched) return;
         if (!(isAiAudible() || session.isProcessing)) return;
         if (realWords(turnInfo.text).length >= BARGE_IN_MIN_WORDS) {
@@ -680,6 +717,7 @@ export const initPlivoSocket = (wss) => {
       });
 
       stt.on('final', (turnInfo) => {
+        session.lastCallerActivityAt = Date.now();
         const alreadyCut = bargeLatched; // the partial-transcript barge-in already stopped the AI for this utterance
         bargeLatched = false; // utterance finished: allow the next interruption
         const text = turnInfo.text;
@@ -775,6 +813,7 @@ export const initPlivoSocket = (wss) => {
             }
             if (greeting) await speakText(greeting);
             else await speakGeneratedOpening();
+            armOpeningRepeat();
           }
 
           if (msg.event === 'media' && msg.media?.payload) {
