@@ -32,6 +32,7 @@ const bakbakAdapter = {
 
     const data = await response.json();
     const list = (data.voices || []).map((v) => ({
+      ...v, // keep any extra fields Bakbak sends (e.g. sample/preview URL) for free previews in the UI
       id: v.id,
       name: v.name,
       language: v.language,
@@ -169,4 +170,4 @@ export const resolveValidVoiceId = async (requestedId) => {
 
 export const synthesizeSpeech = async (params) => {
   return getProvider().synthesize(params);
-};
+};
