@@ -1,5 +1,61 @@
 import ApiError from '../utils/ApiError.js';
 
+// ============================================================================
+// SPEAKABLE-TEXT GUARD
+// Everything that reaches the voice engine goes through this. LLMs leak things a human would never say aloud:
+// lone ".", "...", markdown, emoji, [TOKENS], "20,000." (digit + full stop is read as "dot"/decimal point).
+// Returns '' when nothing speakable is left, so the caller can skip the TTS call entirely.
+// ============================================================================
+export const toSpeakable = (input = '') => {
+  let t = String(input ?? '');
+  t = t
+    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+    .replace(/<think>[\s\S]*$/i, ' ')
+    .replace(/\[[^\]\n]{0,40}\]/g, ' ') // leftover [END_CALL]-style tokens / stage directions
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/[*_`#~>|]+/g, ' ') // markdown
+    .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, ' ') // emoji
+    .replace(/[\u200B\u200C\u2060\uFEFF]/g, '')
+    .replace(/\u2026|\.{2,}/g, ', ') // "..." / "…" -> short pause, never a spoken "dot"
+    .replace(/\s+[-\u2013\u2014]+\s+|[\u2013\u2014]/g, ', ') // dashes -> pause
+    .replace(/(?<=\d),(?=\d)/g, ''); // 20,000 / 2,00,000 -> 20000 / 200000
+
+  const hasDevanagari = /[\u0900-\u097F]/.test(t);
+  // a number followed by a full stop ("... 20000.") gets read as "20000 dot": use the danda / nothing instead
+  t = t.replace(/(\d)\.(?=\s|$)/g, `$1${hasDevanagari ? '।' : ''}`);
+
+  t = t
+    .replace(/\s+([,.;:!?।])/g, '$1') // "है ." -> "है."
+    .replace(/([!?।,;:.])\1+/g, '$1') // "!!" "??" ",," ".." (e.g. "Namaste. [END_CALL]." -> "Namaste..")
+    .replace(/[,;:]+\s*([.!?।])/g, '$1') // ",." -> "."
+    .replace(/(?:^|\s)[.,;:!?।\-]+(?=\s|$)/g, ' ') // punctuation-only fragments
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[\s.,;:!?।\-]+/, '');
+
+  return /[\p{L}\p{N}]/u.test(t) ? t : '';
+};
+
+// 24 kHz mono 16-bit WAV of silence (used only if there is truly nothing to say, so callers never get null audio)
+const silentWavBase64 = (ms = 120) => {
+  const samples = Math.round((24000 * ms) / 1000);
+  const data = Buffer.alloc(samples * 2);
+  const h = Buffer.alloc(44);
+  h.write('RIFF', 0);
+  h.writeUInt32LE(36 + data.length, 4);
+  h.write('WAVEfmt ', 8);
+  h.writeUInt32LE(16, 16);
+  h.writeUInt16LE(1, 20);
+  h.writeUInt16LE(1, 22);
+  h.writeUInt32LE(24000, 24);
+  h.writeUInt32LE(48000, 28);
+  h.writeUInt16LE(2, 32);
+  h.writeUInt16LE(16, 34);
+  h.write('data', 36);
+  h.writeUInt32LE(data.length, 40);
+  return Buffer.concat([h, data]).toString('base64');
+};
+
 const ACTIVE_TTS_PROVIDER = (process.env.TTS_PROVIDER || 'bakbak').toLowerCase();
 
 // ============================================================================
@@ -184,5 +240,11 @@ export const resolveValidVoiceId = async (requestedId) => {
 };
 
 export const synthesizeSpeech = async (params) => {
-  return getProvider().synthesize(params);
+  const text = toSpeakable(params.text);
+  if (process.env.TTS_DEBUG === 'true') console.log('[TTS] in:', JSON.stringify(params.text), '-> out:', JSON.stringify(text));
+  if (!text) {
+    console.warn('[TTS] nothing speakable, skipped:', JSON.stringify(params.text));
+    return { audioBase64: silentWavBase64(), mimeType: 'audio/wav', charsUsed: 0, costInr: 0 };
+  }
+  return getProvider().synthesize({ ...params, text });
 };

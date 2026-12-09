@@ -8,7 +8,7 @@ import {
 import { hangupPlivoCall, transferPlivoCall } from '../services/plivo.service.js';
 import { pendingTransfers } from '../services/transferState.js';
 import { generateReplyStream } from '../services/llm.service.js';
-import { synthesizeSpeech } from '../services/tts.service.js';
+import { synthesizeSpeech, toSpeakable } from '../services/tts.service.js';
 
 const plivoSessions = new Map();
 
@@ -18,30 +18,36 @@ const plivoSessions = new Map();
 const num = (v, d) => (Number.isFinite(Number(v)) && v !== undefined && v !== '' ? Number(v) : d);
 
 const MAX_SENTENCES = num(process.env.REPLY_MAX_SENTENCES, 5); // safety cap only; the agent script decides the real length
+const LOW_CONFIDENCE = num(process.env.STT_LOW_CONFIDENCE, 0.6); // below this the LLM is told the transcript may be wrong
+const STOP_AFTER_QUESTION = process.env.STOP_AFTER_QUESTION === 'true'; // OFF by default: never cuts what the prompt wants said
+const SENTENCE_MIN_CHARS = Math.max(6, num(process.env.SENTENCE_MIN_CHARS, 14)); // shorter pieces are merged with the next sentence
+const MACHINE_WINDOW_MS = num(process.env.MACHINE_DETECT_WINDOW_SEC, 45) * 1000; // voicemail/IVR is only checked early in the call
 const LLM_MAX_TOKENS = num(process.env.LLM_MAX_TOKENS, 320);
 const HISTORY_MESSAGES = 24; // enough memory to follow the script and not repeat questions
 
-// Light, voice-only formatting notes. The AGENT SCRIPT ABOVE IS THE AUTHORITY on what to say, what to ask,
-// how much to explain and when to end the call. These notes must never shorten or override it.
+// Appended to the tenant's prompt. These notes are MECHANICAL only (output must be speakable, how control tokens work).
+// They never decide what the agent says, how long it talks, which language/script it uses or when it switches:
+// all of that comes from the tenant's own system prompt and greeting.
 const VOICE_RULES = `
 
 [PHONE CALL DELIVERY NOTES]
-Everything in the agent instructions above is your script and takes priority: follow its goal, flow, questions, tone and details exactly.
-These notes only adapt that script for a live phone call:
-- Your words are spoken aloud, so write plain speech: no lists, markdown, emojis or symbols.
-- Be natural and conversational. Answer the caller's question fully and helpfully, then move the script forward with your next question. Use as many sentences as the situation needs (usually 2 to 4); do not cut yourself short.
-- Ask one question at a time, then wait for the caller.
-- Follow the script's flow: acknowledge what the caller said, share the relevant detail, then ask the next question. Do not repeat your introduction or questions already answered.
-- Use simple everyday words. Language rules are in the [LANGUAGE] section below.
-- If the caller is not interested or wants to end the call, close politely.`;
+The agent instructions above are the authority on what to say, the flow, the length of replies, the tone and the language. Follow them.
+- Your words are converted to speech: output plain speech only (no markdown, lists, emojis, symbols, brackets or stage directions). Never output a lone "." or "...".
+- The caller's text comes from automatic phone speech-to-text and can be wrong, cut off, or noise. If it does not make sense, ask the caller to repeat instead of assuming what they meant.
+- Do not greet or introduce yourself again after the call has started unless the instructions say so.`;
 
-// The agent's language setting is only the STARTING language. The script (and the caller) can change it.
+// Language is fully decided by the tenant's prompt. The agent language setting is only the starting language.
 const buildLanguageRules = (lang) => `
 
 [LANGUAGE]
 - The agent language setting is "${lang === 'en' ? 'English' : 'Hinglish'}". It only decides the language you START the call in. It is NOT a lock.
 - The agent instructions above have priority on language. If they tell you to switch language depending on what the caller speaks, or to use a specific language, do exactly that even when it differs from the setting.
 - If the script says nothing about language: reply in the language the caller is speaking (Hindi / Hinglish / English) and switch whenever they switch.`;
+
+const ACCURACY_RULES = `
+
+[AUTOMATED MESSAGES]
+- If the "caller" is clearly a recorded or automated message (voicemail, "not reachable", "leave a message", beep, IVR menu) and not a person, do not talk to it: reply with only [END_CALL].`;
 
 // Language of one spoken sentence, used to pick a same-named voice in that language ('hi' | 'en' | null = unsure)
 const HINDI_ROMAN = new Set(['hai', 'hain', 'hoon', 'hun', 'ho', 'tha', 'thi', 'the', 'aap', 'aapka', 'aapki', 'aapko', 'aapke', 'main', 'mujhe', 'mera', 'meri', 'hum', 'hamari', 'hamara', 'kya', 'kyun', 'kyu', 'nahi', 'nahin', 'nhi', 'ji', 'haan', 'han', 'theek', 'thik', 'accha', 'achha', 'bhi', 'toh', 'ka', 'ki', 'ke', 'ko', 'se', 'mein', 'par', 'kaise', 'kab', 'abhi', 'kripya', 'dhanyavaad', 'dhanyavad', 'namaste', 'bol', 'rahi', 'raha', 'rahe', 'karna', 'kar', 'karke', 'kijiye', 'sakta', 'sakti', 'chahiye', 'liye', 'wala', 'wali', 'bataiye', 'batao', 'baat', 'kuch', 'koi', 'aur', 'lekin', 'agar', 'yeh', 'ye', 'woh', 'wo', 'sir', 'madam']);
@@ -96,10 +102,26 @@ const BACKCHANNEL = new Set([
   'haan', 'han', 'ha', 'haa', 'hmm', 'hm', 'hmmm', 'mm', 'mhm', 'ok', 'okay', 'accha', 'acha', 'achha',
   'theek', 'thik', 'ji', 'jee', 'yes', 'yeah', 'yep', 'right', 'sure', 'hello', 'oh', 'uh', 'um', 'ah',
   'हाँ', 'हां', 'हम्म', 'जी', 'ठीक', 'अच्छा', 'ओके', 'हैलो', 'हेलो', 'हूँ', 'हम', 'ओह', 'अच्छा',
+  // greetings: a caller saying "namaste" while the AI is talking is a pleasantry, not a new turn
+  'namaste', 'namaskar', 'namashkar', 'hi', 'hii', 'hey', 'hlo', 'नमस्ते', 'नमस्कार', 'हाय', 'हेल्लो',
 ]);
 const BARGE_IN_MIN_WORDS = Math.max(1, Number(process.env.BARGE_IN_MIN_WORDS) || 2);
 const realWords = (text) =>
   (String(text || '').toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) || []).filter((w) => !BACKCHANNEL.has(w));
+
+// Voicemail / IVR / operator recordings are transcribed as "caller speech" and used to get a full sales conversation.
+// Detect them in the first seconds of the call and hang up instead of talking to a machine.
+const MACHINE_RE = new RegExp(
+  [
+    'voice ?mail', 'leave (?:a|your) message', 'after the (?:tone|beep)', 'at the tone', 'record your message',
+    '(?:person|number|subscriber|customer) you(?: are|\'re|\'ve)?.{0,30}(?:reach|calling|dial)',
+    'not (?:reachable|answering)', '(?:switched|turned) off', 'out of (?:coverage|service)',
+    'cannot be completed',
+    'पहुँच से बाहर', 'पहुंच से बाहर', 'स्विच(?:्ड)? ऑफ', 'वॉइस ?मेल', 'संदेश छोड', 'बीप', 'डायल किया',
+  ].join('|'),
+  'i'
+);
+const looksLikeMachine = (text) => String(text).split(/\s+/).length <= 30 && MACHINE_RE.test(text);
 
 const STT_DOWN_APOLOGY = {
   hi: 'Sorry, abhi hamare system mein thodi technical problem aa gayi hai. Hum aapko thodi der baad call karte hain. Dhanyavaad!',
@@ -131,10 +153,15 @@ const bytesToMs = (bytes) => bytes / 16; // 8kHz * 16-bit mono = 16 bytes per ms
 // 8kHz 16-bit PCM -> ~160ms slices so Plivo can clear its queue cleanly on barge-in
 const CHUNK_BYTES_160MS = 320 * 2 * 4;
 
-// Pull one complete sentence out of streaming text (terminator must be followed by whitespace,
-// so "Rs.5" or "3.5" are never split). Returns null until a full sentence is available.
+// Pull one complete sentence out of streaming text. A terminator only counts when it is followed by whitespace,
+// is not part of "..." and does not belong to an abbreviation ("Rs. 5", "3.5"). Pieces shorter than
+// SENTENCE_MIN_CHARS ("ठीक है.", "namaste!") are merged with the next sentence: one natural TTS clip instead
+// of a choppy clip per fragment.
+const SENTENCE_RE = new RegExp(
+  `^([\\s\\S]{${SENTENCE_MIN_CHARS},}?(?:[!?।॥]|(?<!\\.)(?<!\\b(?:Rs|No|Mr|Mrs|Ms|Dr|Sq|St|approx|etc|vs))\\.(?!\\.))+["')\\]]?)\\s+`
+);
 const takeSentence = (text) => {
-  const m = text.match(/^([\s\S]{6,}?[.!?।]+["')\]]?)\s+/);
+  const m = text.match(SENTENCE_RE);
   if (m) return { sentence: m[1].trim(), rest: text.slice(m[0].length) };
 
   // very long run-on text: split at a comma/space so TTS can start early
@@ -144,6 +171,7 @@ const takeSentence = (text) => {
   }
   return null;
 };
+const ASKS_QUESTION = /[?？]["')\]]?$/;
 
 export const initPlivoSocket = (wss) => {
   wss.on('connection', async (ws, req) => {
@@ -167,7 +195,11 @@ export const initPlivoSocket = (wss) => {
       const maxCallDurationSec = callLog.agent?.maxCallDurationSec || null;
       const transferAfterSec = transferNumber ? callLog.agent?.transferAfterSec || null : null;
       const systemPrompt =
-        basePrompt + VOICE_RULES + buildLanguageRules(callLog.agent?.language) + buildControlRules({ hasTransfer: !!transferNumber });
+        basePrompt +
+        VOICE_RULES +
+        buildLanguageRules(callLog.agent?.language) +
+        ACCURACY_RULES +
+        buildControlRules({ hasTransfer: !!transferNumber });
       const greeting =
         callLog.agent?.greetingMessage ||
         'Namaste! Main AI assistant bol rahi hoon, kya aap se 2 minute baat ho sakti hai?';
@@ -183,6 +215,7 @@ export const initPlivoSocket = (wss) => {
         messages: [{ role: 'system', content: systemPrompt }],
         transcript: [],
         totalCostInr: 0,
+        sttNote: '', // per-turn hint when the last transcript looks unreliable
 
         stt: null, // AssemblyAI streaming session (one per call)
         finishing: false, // a hang-up / transfer is in progress: ignore new caller turns
@@ -246,6 +279,7 @@ export const initPlivoSocket = (wss) => {
           const left = Math.max(0, maxCallDurationSec - el);
           clock += ` The call is automatically cut in ${left} seconds - wrap up politely before that.`;
         }
+        if (session.sttNote) clock += `\n${session.sttNote}`;
         return [{ role: 'system', content: sys.content + clock }, ...rest.slice(-HISTORY_MESSAGES)];
       };
 
@@ -255,8 +289,13 @@ export const initPlivoSocket = (wss) => {
         let chain = Promise.resolve();
         let count = 0;
 
-        const queue = (sentence) => {
-          if (!sentence) return;
+        const queue = (rawSentence) => {
+          // never send punctuation-only / markdown / "..." fragments to the voice engine (that is the spoken "dot")
+          const sentence = toSpeakable(rawSentence);
+          if (!sentence) {
+            if (rawSentence && rawSentence.trim()) console.log(`[Plivo][${callId}] dropped non-speakable fragment: ${JSON.stringify(rawSentence)}`);
+            return;
+          }
           count += 1;
           session.pendingSpeech += 1;
           const ttsPromise = synthesizeSpeech({
@@ -306,15 +345,14 @@ export const initPlivoSocket = (wss) => {
         const gen = session.speechGeneration;
         const speaker = createSpeaker(gen);
         let rest = text.trim();
-        let n = 0;
-        while (rest && n < 3) {
+        // (old code stopped after 3 sentences and silently dropped the remainder of a longer greeting)
+        while (rest) {
           const cut = takeSentence(rest + ' ');
           if (!cut) break;
           speaker.queue(cut.sentence);
           rest = cut.rest.trim();
-          n += 1;
         }
-        if (rest && n < 3) speaker.queue(rest);
+        if (rest) speaker.queue(rest);
         await speaker.done();
       };
 
@@ -387,6 +425,10 @@ export const initPlivoSocket = (wss) => {
         try {
           const conf = turnInfo.avgConfidence == null ? 'n/a' : turnInfo.avgConfidence.toFixed(2);
           console.log(`[Plivo STT][${callId}] final #${turnInfo.order} (conf ${conf}):`, userText);
+          const lowConf = turnInfo.avgConfidence != null && turnInfo.avgConfidence < LOW_CONFIDENCE;
+          session.sttNote = lowConf
+            ? '[TRANSCRIPT WARNING] The last caller message was transcribed with LOW confidence and may be wrong or cut off. Do not guess what they meant: if it does not clearly answer your last question, say you did not catch it and ask that same question again.'
+            : '';
           addUserText(userText);
 
           const speaker = createSpeaker(gen);
@@ -402,7 +444,8 @@ export const initPlivoSocket = (wss) => {
               console.log(`[Plivo][${callId}] first sentence ready ${firstSentenceAt - t0}ms after final transcript`);
             }
             speaker.queue(s);
-            if (speaker.count() >= MAX_SENTENCES) stopQueueing = true; // keep replies short
+            // optional (STOP_AFTER_QUESTION=true): nothing after the first question is spoken
+            if (speaker.count() >= MAX_SENTENCES || (STOP_AFTER_QUESTION && ASKS_QUESTION.test(s.trim()))) stopQueueing = true;
           };
 
           const llm = await generateReplyStream({
@@ -492,6 +535,7 @@ export const initPlivoSocket = (wss) => {
       });
 
       stt.on('final', (turnInfo) => {
+        const alreadyCut = bargeLatched; // the partial-transcript barge-in already stopped the AI for this utterance
         bargeLatched = false; // utterance finished: allow the next interruption
         const text = turnInfo.text;
         if (!text || !/[\p{L}\p{N}]/u.test(text)) return; // empty / punctuation-only final: ignore
@@ -501,12 +545,30 @@ export const initPlivoSocket = (wss) => {
           session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
           return;
         }
-        // Only a backchannel ("haan", "hmm", "ok") while the AI is still talking/thinking: keep the AI going.
-        if (realWords(text).length === 0 && (isAiAudible() || session.isProcessing)) {
+
+        // Voicemail / IVR / "not reachable" recording: do not hold a conversation with a machine
+        if (Date.now() - session.startedAt < MACHINE_WINDOW_MS && looksLikeMachine(text)) {
+          console.log(`[Plivo][${callId}] voicemail / automated message detected: "${text}"`);
+          session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
+          triggerBargeIn();
+          doEndCall('Voicemail / automated message detected').catch(() => {});
+          return;
+        }
+
+        const aiBusy = isAiAudible() || session.isProcessing;
+
+        // Only a backchannel / pleasantry ("haan", "hmm", "ok", "namaste") while the AI is still talking/thinking: keep the AI going.
+        if (realWords(text).length === 0 && aiBusy) {
           session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
           console.log(`[Plivo][${callId}] backchannel ignored: "${text}"`);
           return;
         }
+
+        // Real caller speech while the AI is talking or generating: stop the old reply FIRST. Previously a one-word
+        // final (e.g. "Namaste") did not cut the old reply but still started a NEW one, so replies stacked up and
+        // the AI kept talking over the caller and re-asking different versions of the same question.
+        if (aiBusy && !alreadyCut) triggerBargeIn();
+
         processCallerTurn(text, turnInfo).catch((e) => console.error('[Plivo Turn Error]:', e));
       });
 
