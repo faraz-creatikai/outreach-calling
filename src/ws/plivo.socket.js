@@ -115,6 +115,62 @@ const BACKCHANNEL = new Set([
   'namaste', 'namaskar', 'namashkar', 'hi', 'hii', 'hey', 'hlo', 'नमस्ते', 'नमस्कार', 'हाय', 'हेल्लो',
 ]);
 const BARGE_IN_MIN_WORDS = Math.max(1, Number(process.env.BARGE_IN_MIN_WORDS) || 2);
+// Loudness of one 16-bit PCM frame in dBFS (0 = full scale, about -90 = digital silence). Diagnostics only: the audio
+// itself is never modified.
+const frameDbfs = (pcm) => {
+  const n = pcm.length >> 1;
+  if (!n) return -100;
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    const v = pcm.readInt16LE(i << 1);
+    sum += v * v;
+  }
+  const rms = Math.sqrt(sum / n);
+  return rms > 0 ? 20 * Math.log10(rms / 32768) : -100;
+};
+
+// ----------------------------------------------------------------------------
+// QUIET-CALLER BOOST (applied only to the audio sent to the speech-to-text, never to what the caller hears/records)
+// Phone callers who speak softly reach the STT at a very low level and get mis-transcribed. This lifts quiet speech
+// toward a normal level and leaves everything else alone:
+//   - never lowers volume (gain >= 1), never boosts above MAX_GAIN, hard-clips protected
+//   - line noise is not boosted: only frames clearly above the tracked noise floor count as speech
+//   - gain changes smoothly, so there is no pumping
+// Kill switch: STT_AUTO_GAIN=false
+// ----------------------------------------------------------------------------
+const AUTO_GAIN = process.env.STT_AUTO_GAIN !== 'false';
+const GAIN_TARGET_DB = -24; // loudness a normal caller reaches
+const GAIN_MAX = 5; // about +14 dB
+const createQuietGain = () => {
+  let gain = 1;
+  let floorDb = -60; // running estimate of the line's noise level
+  return (pcm) => {
+    if (!AUTO_GAIN) return pcm;
+    const db = frameDbfs(pcm);
+
+    // noise floor: drops to quiet frames immediately, creeps up slowly
+    floorDb = db < floorDb ? db : floorDb + (db - floorDb) * 0.001;
+    floorDb = Math.min(-45, Math.max(-70, floorDb));
+
+    const isSpeech = db > -52 && db > floorDb + 12;
+    if (isSpeech) {
+      const want = Math.min(GAIN_MAX, Math.max(1, 10 ** ((GAIN_TARGET_DB - db) / 20)));
+      gain += (want - gain) * (want < gain ? 0.6 : 0.3); // come down fast, go up smoothly
+    } else {
+      gain = Math.max(1, gain * 0.8); // back to unity quickly, so noise is never carried along
+    }
+    if (gain < 1.05) return pcm;
+
+    const out = Buffer.allocUnsafe(pcm.length);
+    const n = pcm.length >> 1;
+    for (let i = 0; i < n; i++) {
+      const v = Math.round(pcm.readInt16LE(i << 1) * gain);
+      out.writeInt16LE(v > 32767 ? 32767 : v < -32768 ? -32768 : v, i << 1);
+    }
+    return out;
+  };
+};
+
 const realWords = (text) =>
   (String(text || '').toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) || []).filter((w) => !BACKCHANNEL.has(w));
 
@@ -228,6 +284,7 @@ export const initPlivoSocket = (wss) => {
         transcript: [],
         totalCostInr: 0,
         sttNote: '', // per-turn hint when the last transcript looks unreliable
+        lastCallerNorm: '', // previous caller transcript (normalised), to spot an STT that is stuck on one word
 
         stt: null, // AssemblyAI streaming session (one per call)
         finishing: false, // a hang-up / transfer is in progress: ignore new caller turns
@@ -476,6 +533,19 @@ export const initPlivoSocket = (wss) => {
         }
       };
 
+      // Caller-audio level since the previous final transcript (diagnostics for "quiet / unclear caller" reports)
+      const level = { peak: -100, sum: 0, n: 0 };
+      const takeLevel = () => {
+        const out =
+          level.n > 0
+            ? `level peak ${level.peak.toFixed(0)} dBFS, avg ${(level.sum / level.n).toFixed(0)} dBFS`
+            : 'level no audible audio';
+        level.peak = -100;
+        level.sum = 0;
+        level.n = 0;
+        return out;
+      };
+
       // ----- one caller turn: final transcript -> LLM (streaming) -> TTS (per sentence) -----
       const processCallerTurn = async (userText, turnInfo) => {
         const turn = ++session.turn;
@@ -485,11 +555,25 @@ export const initPlivoSocket = (wss) => {
 
         try {
           const conf = turnInfo.avgConfidence == null ? 'n/a' : turnInfo.avgConfidence.toFixed(2);
-          console.log(`[Plivo STT][${callId}] final #${turnInfo.order} (conf ${conf}):`, userText);
+          // Diagnostics: avg + weakest word confidence, language the STT detected, words in the turn.
+          // Weak words in an otherwise confident turn = unclear audio; low everywhere = quiet/noisy line or wrong language.
+          const wordConfs = (turnInfo.words || []).map((w) => w.confidence).filter((c) => typeof c === 'number');
+          const minConf = wordConfs.length ? Math.min(...wordConfs).toFixed(2) : 'n/a';
+          console.log(
+            `[Plivo STT][${callId}] final #${turnInfo.order} (conf ${conf}, weakest word ${minConf}, lang ${turnInfo.languageCode || 'n/a'}, ${wordConfs.length} words, ${takeLevel()}):`,
+            userText
+          );
           const lowConf = turnInfo.avgConfidence != null && turnInfo.avgConfidence < LOW_CONFIDENCE;
-          session.sttNote = lowConf
-            ? '[TRANSCRIPT WARNING] The last caller message was transcribed with LOW confidence and may be wrong or cut off. Do not guess what they meant: if it does not clearly answer your last question, say you did not catch it and ask that same question again.'
-            : '';
+          // The caller said exactly the same thing as last turn: the STT is stuck on a word it cannot recognise
+          // (e.g. a place name heard as "See scheme" three times). Asking the same question again will not help.
+          const norm = userText.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+          const repeated = !!norm && norm === session.lastCallerNorm;
+          session.lastCallerNorm = norm;
+          session.sttNote = repeated
+            ? '[TRANSCRIPT WARNING] The caller said exactly the same words as in their previous message, so the speech recognition is probably failing on a word they keep saying. Do not ask the question the same way again: ask them to say it differently or spell it out.'
+            : lowConf
+              ? '[TRANSCRIPT WARNING] The last caller message was transcribed with LOW confidence and may be wrong or cut off. Do not guess what they meant: if it does not clearly answer your last question, say you did not catch it and ask that same question again.'
+              : '';
           addUserText(userText);
 
           const speaker = createSpeaker(gen);
@@ -674,6 +758,7 @@ export const initPlivoSocket = (wss) => {
       });
 
       let loggedFirstFrame = false;
+      const quietGain = createQuietGain();
 
       ws.on('message', async (raw) => {
         try {
@@ -698,8 +783,15 @@ export const initPlivoSocket = (wss) => {
               loggedFirstFrame = true;
               console.log(`[Plivo][${callId}] first media frame: ${pcm.length} bytes (${bytesToMs(pcm.length)}ms)`);
             }
-            // Raw 8 kHz s16le straight to AssemblyAI - no gain, no filter, no resampling.
-            stt.sendAudio(pcm);
+            // 8 kHz s16le to AssemblyAI. Only quiet speech is lifted (see createQuietGain); loud/normal audio is untouched.
+            stt.sendAudio(quietGain(pcm));
+            // level meter (read-only): frames quieter than -55 dBFS are line silence and are not counted
+            const db = frameDbfs(pcm);
+            if (db > -55) {
+              if (db > level.peak) level.peak = db;
+              level.sum += db;
+              level.n += 1;
+            }
           }
 
           if (msg.event === 'stop') {
