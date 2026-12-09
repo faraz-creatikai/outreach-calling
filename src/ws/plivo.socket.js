@@ -36,13 +36,13 @@ The agent instructions above are the authority on what to say, the flow, the len
 - The caller's text comes from automatic phone speech-to-text and can be wrong, cut off, or noise. If it does not make sense, ask the caller to repeat instead of assuming what they meant.
 - The opening greeting has already been spoken (it is the first assistant message). Do not repeat anything you have already said earlier in the call.`;
 
-// Language is fully decided by the tenant's prompt. The agent language setting is only the starting language.
+// Language is fully decided by the tenant's prompt (which language, when to switch, how to mix languages).
+// The agent "language" field is ONLY a fallback for prompts that say nothing about language.
 const buildLanguageRules = (lang) => `
 
 [LANGUAGE]
-- The agent language setting is "${lang === 'en' ? 'English' : 'Hinglish'}". It only decides the language you START the call in. It is NOT a lock.
-- The agent instructions above have priority on language. If they tell you to switch language depending on what the caller speaks, or to use a specific language, do exactly that even when it differs from the setting.
-- If the script says nothing about language: reply in the language the caller is speaking (Hindi / Hinglish / English) and switch whenever they switch.`;
+- The agent instructions above fully decide the language: which language to speak, when to switch, and how to mix languages (for example: follow the caller's language, speak only Hindi, or natural Hindi + English mixed like many Indians speak). Follow them exactly, whatever they say.
+- ONLY if the instructions say nothing about language: default to ${lang === 'en' ? 'English' : 'Hinglish (Hindi + English mixed)'} and follow the language the caller speaks.`;
 
 const ACCURACY_RULES = `
 
@@ -56,6 +56,15 @@ const detectSentenceLanguage = (t) => {
   const words = String(t).toLowerCase().match(/[a-z]+/g) || [];
   if (words.length >= 5 && !words.some((w) => HINDI_ROMAN.has(w))) return 'en';
   return null;
+};
+
+// Language the agent is ACTUALLY speaking right now (follows what the LLM wrote, i.e. the tenant's prompt), used to pick
+// the language of the few built-in lines (farewell, handoff, error apology). 'hi' | 'en' | null = unsure.
+const detectLiveLang = (t) => {
+  if (/[\u0900-\u097F]/.test(t)) return 'hi';
+  const words = String(t).toLowerCase().match(/[a-z]+/g) || [];
+  if (words.some((w) => HINDI_ROMAN.has(w))) return 'hi';
+  return words.length >= 4 ? 'en' : null;
 };
 
 // Control tokens the AI may put at the END of a reply (spoken text never contains them)
@@ -214,6 +223,7 @@ export const initPlivoSocket = (wss) => {
         llmModel: callLog.agent?.llmModel || 'sarvam-105b-conversations',
         // language used for TTS + the apology line ('en' | 'hi'). STT steering is decided separately below.
         sttLanguage: callLog.agent?.language === 'en' ? 'en' : 'hi',
+        liveLang: callLog.agent?.language === 'en' ? 'en' : 'hi', // updated from what the agent actually speaks
         messages: [{ role: 'system', content: systemPrompt }],
         transcript: [],
         totalCostInr: 0,
@@ -303,7 +313,7 @@ export const initPlivoSocket = (wss) => {
           const ttsPromise = synthesizeSpeech({
             text: sentence,
             voiceId: session.voiceId,
-            language: session.sttLanguage,
+            language: session.liveLang,
             languageHint: detectSentenceLanguage(sentence),
           }).catch((err) => {
             console.error('[Plivo TTS Error]:', err.message || err);
@@ -335,6 +345,8 @@ export const initPlivoSocket = (wss) => {
             const durMs = bytesToMs(pcm8k.length);
             session.playingUntil = Math.max(Date.now(), session.playingUntil) + durMs;
             addAssistantText(replyId, sentence);
+            const spoken = detectLiveLang(sentence);
+            if (spoken) session.liveLang = spoken;
           }).finally(() => {
             session.pendingSpeech = Math.max(0, session.pendingSpeech - 1);
           });
@@ -443,7 +455,7 @@ export const initPlivoSocket = (wss) => {
         } catch (e) {
           console.error('[Plivo Transfer Error]:', e.message || e);
           session.finishing = false; // transfer failed: stay on the call
-          await speakText(HANDOFF_FAILED[session.sttLanguage] || HANDOFF_FAILED.hi).catch(() => {});
+          await speakText(HANDOFF_FAILED[session.liveLang] || HANDOFF_FAILED.hi).catch(() => {});
         }
       };
 
@@ -452,7 +464,7 @@ export const initPlivoSocket = (wss) => {
         if (session.closing || session.finishing) return;
         session.finishing = true; // stop reacting to the caller while we wrap up
         triggerBargeIn(); // cut whatever the AI is saying / generating
-        const lang = session.sttLanguage;
+        const lang = session.liveLang;
         await speakText(kind === 'transfer' ? HANDOFF[lang] || HANDOFF.hi : FAREWELL[lang] || FAREWELL.hi).catch(() => {});
         await waitForPlayback();
         if (session.closing) return;
@@ -627,7 +639,7 @@ export const initPlivoSocket = (wss) => {
         if (session.sttDown || session.closing) return;
         session.sttDown = true;
         triggerBargeIn();
-        await speakText(STT_DOWN_APOLOGY[session.sttLanguage] || STT_DOWN_APOLOGY.hi).catch(() => {});
+        await speakText(STT_DOWN_APOLOGY[session.liveLang] || STT_DOWN_APOLOGY.hi).catch(() => {});
       });
 
       stt.start();
