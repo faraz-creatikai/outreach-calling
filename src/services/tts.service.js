@@ -52,7 +52,7 @@ const bakbakAdapter = {
     );
   },
 
-  async synthesize({ text, voiceId, language, model, speed = Number(process.env.BAKBAK_SPEED) || 1.05 }) {
+  async synthesize({ text, voiceId, language, languageHint, model, speed = Number(process.env.BAKBAK_SPEED) || 1.05 }) {
     if (!process.env.BAKBAK_API_KEY) {
       throw new ApiError(500, 'Bakbak API key is not configured');
     }
@@ -65,12 +65,27 @@ const bakbakAdapter = {
       throw new ApiError(502, 'No voices available on Bakbak account');
     }
 
-    const resolvedModel = model || selectedVoice.model;
-    const resolvedLanguage = selectedVoice.language || language || 'hi';
+    // A Bakbak voice only speaks its own language. When the agent switches language mid-call (languageHint),
+    // use the same-named voice in that language if the account has one (e.g. Simran hi <-> Simran en).
+    let voice = selectedVoice;
+    if (languageHint && process.env.TTS_FOLLOW_LANGUAGE !== 'false') {
+      const want = (l) => {
+        const x = String(l || '').toLowerCase();
+        return languageHint === 'en' ? x.startsWith('en') : x === languageHint;
+      };
+      if (!want(selectedVoice.language)) {
+        const base = (n) => String(n || '').toLowerCase().replace(/\s*m1$/, '').trim();
+        const sibling = voices.find((v) => base(v.name) === base(selectedVoice.name) && want(v.language));
+        if (sibling) voice = sibling;
+      }
+    }
+
+    const resolvedModel = voice === selectedVoice && model ? model : voice.model;
+    const resolvedLanguage = voice.language || language || 'hi';
 
     const payload = {
       text,
-      voice_id: selectedVoice.id,
+      voice_id: voice.id,
       model: resolvedModel,
       language: resolvedLanguage,
       output_format: {

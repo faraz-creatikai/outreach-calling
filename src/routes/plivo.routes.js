@@ -116,11 +116,26 @@ router.post('/hangup', async (req, res) => {
   const duration = Number(req.body.Duration || req.body.BillDuration || 0);
   const hangupCause = String(req.body.HangupCause || '').toUpperCase();
 
+  const callStatus = String(req.body.CallStatus || '').toLowerCase();
+  const source = String(req.body.HangupSource || '').toLowerCase();
+  const causeText = `${hangupCause} ${String(req.body.HangupCauseName || '').toUpperCase()}`.replace(/[^A-Z0-9]+/g, '_');
+  console.log(
+    `[Plivo Hangup][${callId}] status=${callStatus || '-'} cause=${causeText.trim() || '-'} source=${source || '-'} duration=${duration}`
+  );
+
+  // Never answered / declined / cut while ringing => NO_ANSWER. Only real network or number errors => FAILED.
+  const NOT_ANSWERED = ['NO_ANSWER', 'NO_USER_RESPONSE', 'ORIGINATOR_CANCEL', 'REJECT', 'BUSY', 'CANCEL', 'TIMEOUT', 'ABSENT', 'DECLINE'];
+  const REAL_FAILURE = ['UNALLOCATED', 'INVALID', 'TEMPORARY_FAILURE', 'NETWORK', 'CONGESTION', 'UNAVAILABLE', 'OUT_OF_ORDER', 'INTERWORKING', 'RECOVERY', 'BLOCKED'];
+
   let status = 'COMPLETED';
-  if (duration === 0 && (hangupCause.includes('NO_ANSWER') || hangupCause.includes('ORIGINATOR_CANCEL'))) {
-    status = 'NO_ANSWER';
-  } else if (duration === 0 && hangupCause !== 'NORMAL_CLEARING') {
-    status = 'FAILED';
+  if (duration === 0) {
+    if (NOT_ANSWERED.some((w) => causeText.includes(w)) || ['busy', 'no-answer', 'timeout', 'cancel'].includes(callStatus) || source === 'callee') {
+      status = 'NO_ANSWER';
+    } else if (REAL_FAILURE.some((w) => causeText.includes(w)) || callStatus === 'failed') {
+      status = 'FAILED';
+    } else {
+      status = 'NO_ANSWER'; // zero talk time and no error: the call was never picked up
+    }
   }
 
   if (callId) {

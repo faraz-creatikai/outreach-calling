@@ -32,8 +32,25 @@ These notes only adapt that script for a live phone call:
 - Be natural and conversational. Answer the caller's question fully and helpfully, then move the script forward with your next question. Use as many sentences as the situation needs (usually 2 to 4); do not cut yourself short.
 - Ask one question at a time, then wait for the caller.
 - Follow the script's flow: acknowledge what the caller said, share the relevant detail, then ask the next question. Do not repeat your introduction or questions already answered.
-- Reply in the caller's language (Hinglish / Hindi / English) with simple everyday words.
+- Use simple everyday words. Language rules are in the [LANGUAGE] section below.
 - If the caller is not interested or wants to end the call, close politely.`;
+
+// The agent's language setting is only the STARTING language. The script (and the caller) can change it.
+const buildLanguageRules = (lang) => `
+
+[LANGUAGE]
+- The agent language setting is "${lang === 'en' ? 'English' : 'Hinglish'}". It only decides the language you START the call in. It is NOT a lock.
+- The agent instructions above have priority on language. If they tell you to switch language depending on what the caller speaks, or to use a specific language, do exactly that even when it differs from the setting.
+- If the script says nothing about language: reply in the language the caller is speaking (Hindi / Hinglish / English) and switch whenever they switch.`;
+
+// Language of one spoken sentence, used to pick a same-named voice in that language ('hi' | 'en' | null = unsure)
+const HINDI_ROMAN = new Set(['hai', 'hain', 'hoon', 'hun', 'ho', 'tha', 'thi', 'the', 'aap', 'aapka', 'aapki', 'aapko', 'aapke', 'main', 'mujhe', 'mera', 'meri', 'hum', 'hamari', 'hamara', 'kya', 'kyun', 'kyu', 'nahi', 'nahin', 'nhi', 'ji', 'haan', 'han', 'theek', 'thik', 'accha', 'achha', 'bhi', 'toh', 'ka', 'ki', 'ke', 'ko', 'se', 'mein', 'par', 'kaise', 'kab', 'abhi', 'kripya', 'dhanyavaad', 'dhanyavad', 'namaste', 'bol', 'rahi', 'raha', 'rahe', 'karna', 'kar', 'karke', 'kijiye', 'sakta', 'sakti', 'chahiye', 'liye', 'wala', 'wali', 'bataiye', 'batao', 'baat', 'kuch', 'koi', 'aur', 'lekin', 'agar', 'yeh', 'ye', 'woh', 'wo', 'sir', 'madam']);
+const detectSentenceLanguage = (t) => {
+  if (/[\u0900-\u097F]/.test(t)) return 'hi';
+  const words = String(t).toLowerCase().match(/[a-z]+/g) || [];
+  if (words.length >= 5 && !words.some((w) => HINDI_ROMAN.has(w))) return 'en';
+  return null;
+};
 
 // Control tokens the AI may put at the END of a reply (spoken text never contains them)
 const CONTROL_RE = /\[\s*(END_CALL|TRANSFER_CALL)\s*\]/gi;
@@ -149,7 +166,8 @@ export const initPlivoSocket = (wss) => {
       const transferNumber = callLog.agent?.transferNumber || null;
       const maxCallDurationSec = callLog.agent?.maxCallDurationSec || null;
       const transferAfterSec = transferNumber ? callLog.agent?.transferAfterSec || null : null;
-      const systemPrompt = basePrompt + VOICE_RULES + buildControlRules({ hasTransfer: !!transferNumber });
+      const systemPrompt =
+        basePrompt + VOICE_RULES + buildLanguageRules(callLog.agent?.language) + buildControlRules({ hasTransfer: !!transferNumber });
       const greeting =
         callLog.agent?.greetingMessage ||
         'Namaste! Main AI assistant bol rahi hoon, kya aap se 2 minute baat ho sakti hai?';
@@ -245,6 +263,7 @@ export const initPlivoSocket = (wss) => {
             text: sentence,
             voiceId: session.voiceId,
             language: session.sttLanguage,
+            languageHint: detectSentenceLanguage(sentence),
           }).catch((err) => {
             console.error('[Plivo TTS Error]:', err.message || err);
             return null;
@@ -440,11 +459,15 @@ export const initPlivoSocket = (wss) => {
       // ----- AssemblyAI streaming STT -----
       // Hinglish => no language steering (native Hindi/English code-switching; the docs warn that listing
       // several codes can make speech come out in the wrong language). English agents => ['en'].
+      // The agent language is only the starting language, so STT must NOT be locked to it (otherwise a caller who
+      // switches to Hindi is transcribed as English and the script's language switch never triggers).
+      // Set STT_LOCK_LANGUAGE=true to restore the old lock for English agents.
+      const lockEnglish = process.env.STT_LOCK_LANGUAGE === 'true' && callLog.agent?.language === 'en';
       const stt = new AssemblyAIStreamingSession({
         callId,
-        languageCodes: callLog.agent?.language === 'en' ? ['en'] : null,
+        languageCodes: lockEnglish ? ['en'] : null,
         prompt: buildSttPrompt({
-          language: callLog.agent?.language === 'en' ? 'en' : 'hinglish',
+          language: lockEnglish ? 'en' : 'hinglish',
           tenantName: callLog.tenant?.name,
           recipientName: callLog.recipientName,
         }),
