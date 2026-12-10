@@ -2,6 +2,7 @@ import { Router } from 'express';
 import prisma from '../config/prisma.js';
 import { pendingTransfers } from '../services/transferState.js';
 import { buildPlivoStreamXml } from '../services/plivo.service.js';
+import { sendCallWebhook } from '../services/webhook.service.js';
 
 const router = Router();
 
@@ -165,6 +166,11 @@ router.post('/hangup', async (req, res) => {
         }
       }, 10000);
     }
+
+    // Tell the tenant's CRM the call is over (tenant webhookUrl). Fire-and-forget: can never affect this callback.
+    // Answered call: wait a little so the transcript, end reason and recording URL are saved first.
+    // Unanswered / failed call: nothing more will be saved, send right away.
+    setTimeout(() => sendCallWebhook(callId).catch(() => {}), duration > 0 ? 15000 : 0);
   }
 
   res.sendStatus(200);
