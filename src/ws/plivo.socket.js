@@ -17,6 +17,16 @@ const plivoSessions = new Map();
 // ============================================================================
 const num = (v, d) => (Number.isFinite(Number(v)) && v !== undefined && v !== '' ? Number(v) : d);
 
+// Agent language setting -> 'en' | 'hinglish'. Accepts whatever was saved ("en", "English", "en-IN", "hinglish", "Hindi", "hi"...).
+const EN_VALUES = ['en', 'eng', 'english'];
+const HINGLISH_VALUES = ['hinglish', 'hindi', 'hi', 'hin', 'hindi-english'];
+const normalizeAgentLang = (v) => {
+  const s = String(v || '').trim().toLowerCase();
+  if (EN_VALUES.includes(s) || s.startsWith('en-') || s.startsWith('en_')) return 'en';
+  if (HINGLISH_VALUES.includes(s) || s.startsWith('hi-') || s.startsWith('hi_')) return 'hinglish';
+  return 'hinglish'; // unknown or empty value: Hinglish is the default mode
+};
+
 const MAX_SENTENCES = num(process.env.REPLY_MAX_SENTENCES, 5); // safety cap only; the agent script decides the real length
 const OPENING_REPEAT_AFTER_MS = num(process.env.OPENING_REPEAT_AFTER_SEC, 5) * 1000; // silence after the opening line before it is said again (0 = off)
 const OPENING_MAX_REPEATS = num(process.env.OPENING_MAX_REPEATS, 1);
@@ -38,13 +48,19 @@ The agent instructions above are the authority on what to say, the flow, the len
 - The caller's text comes from automatic phone speech-to-text and can be wrong, cut off, or noise. If it does not make sense, ask the caller to repeat instead of assuming what they meant.
 - The opening greeting has already been spoken (it is the first assistant message). Do not repeat anything you have already said earlier in the call.`;
 
-// Language is fully decided by the tenant's prompt (which language, when to switch, how to mix languages).
-// The agent "language" field is ONLY a fallback for prompts that say nothing about language.
-const buildLanguageRules = (lang) => `
+// The agent "language" setting decides the language the call STARTS in and stays in. The prompt can change it later,
+// only when it explicitly says to (e.g. follow the caller's language).
+const buildLanguageRules = (lang) => {
+  const en = lang === 'en';
+  const start = en ? 'ENGLISH' : 'HINGLISH (natural Hindi + English mixed, the way many Indians speak)';
+  return `
 
 [LANGUAGE]
-- The agent instructions above fully decide the language: which language to speak, when to switch, and how to mix languages (for example: follow the caller's language, speak only Hindi, or natural Hindi + English mixed like many Indians speak). Follow them exactly, whatever they say.
-- ONLY if the instructions say nothing about language: default to ${lang === 'en' ? 'English' : 'Hinglish (Hindi + English mixed)'} and follow the language the caller speaks.`;
+- This agent's language setting is ${start}.
+- START in ${start}: your first reply, and every reply after it, must be in ${start}, whatever language the examples or wording inside the agent instructions are written in.
+- Change language ONLY if the agent instructions above explicitly tell you to (for example "follow the caller's language" or "switch to Hindi if the caller speaks Hindi"), and only after the caller has clearly spoken a full sentence in that other language. A greeting, "hello", "haan", "ok" or a single word does not count as switching.
+- If the agent instructions do not explicitly allow changing language, stay in ${start} for the whole call.${en ? '\n- English means English only: plain English words in English letters. No Hindi words, no Devanagari.' : ''}`;
+};
 
 const ACCURACY_RULES = `
 
@@ -261,10 +277,12 @@ export const initPlivoSocket = (wss) => {
       const transferNumber = callLog.agent?.transferNumber || null;
       const maxCallDurationSec = callLog.agent?.maxCallDurationSec || null;
       const transferAfterSec = transferNumber ? callLog.agent?.transferAfterSec || null : null;
+      const agentLang = normalizeAgentLang(callLog.agent?.language);
+      console.log(`[Plivo][${callId}] agent language setting: "${callLog.agent?.language}" -> ${agentLang}`);
       const systemPrompt =
         basePrompt +
         VOICE_RULES +
-        buildLanguageRules(callLog.agent?.language) +
+        buildLanguageRules(agentLang) +
         ACCURACY_RULES +
         buildControlRules({ hasTransfer: !!transferNumber });
       // The tenant's greeting is spoken exactly as written. If the greeting field is empty, the opening line is
@@ -280,8 +298,8 @@ export const initPlivoSocket = (wss) => {
         voiceId: callLog.agent?.ttsVoiceId || null,
         llmModel: callLog.agent?.llmModel || 'sarvam-105b-conversations',
         // language used for TTS + the apology line ('en' | 'hi'). STT steering is decided separately below.
-        sttLanguage: callLog.agent?.language === 'en' ? 'en' : 'hi',
-        liveLang: callLog.agent?.language === 'en' ? 'en' : 'hi', // updated from what the agent actually speaks
+        sttLanguage: agentLang === 'en' ? 'en' : 'hi',
+        liveLang: agentLang === 'en' ? 'en' : 'hi', // updated from what the agent actually speaks
         messages: [{ role: 'system', content: systemPrompt }],
         transcript: [],
         totalCostInr: 0,
@@ -684,7 +702,7 @@ export const initPlivoSocket = (wss) => {
       // The agent language is only the starting language, so STT must NOT be locked to it (otherwise a caller who
       // switches to Hindi is transcribed as English and the script's language switch never triggers).
       // Set STT_LOCK_LANGUAGE=true to restore the old lock for English agents.
-      const lockEnglish = process.env.STT_LOCK_LANGUAGE === 'true' && callLog.agent?.language === 'en';
+      const lockEnglish = process.env.STT_LOCK_LANGUAGE === 'true' && agentLang === 'en';
       const stt = new AssemblyAIStreamingSession({
         callId,
         languageCodes: lockEnglish ? ['en'] : null,
