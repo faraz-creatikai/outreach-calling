@@ -5,6 +5,7 @@ import callRoutes from './routes/call.routes.js';
 import plivoRoutes from './routes/plivo.routes.js';
 import tenantRoutes from './routes/tenant.routes.js';
 import authRoutes from './routes/auth.routes.js';
+import incomingForwardRoutes from './routes/incoming.routes.js';
 import ApiError from './utils/ApiError.js';
 import { errorHandler } from './middlewares/errorHandler.js';
 
@@ -39,6 +40,8 @@ app.use(express.static(publicDir));
 app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
 
 app.use(express.urlencoded({ extended: true }));
+
+app.use('/api/incoming-forward', incomingForwardRoutes);
 app.use('/api/plivo', plivoRoutes);
 
 // Clean UI routes

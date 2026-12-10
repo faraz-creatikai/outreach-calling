@@ -176,4 +176,63 @@ router.post('/hangup', async (req, res) => {
   res.sendStatus(200);
 });
 
+
+
+// ============================================================================
+// INCOMING CALL FORWARDING
+// Plivo number's Application Answer URL = {PUBLIC_BASE_URL}/api/plivo/incoming (POST)
+// Tenant = the one that most recently called this caller (last 10 digits). Destination always comes from the DB.
+// No tenant / inactive / blank forward number => call rejected (not answered, no cost).
+// ============================================================================
+const xml = (res, inner) => {
+  res.set('Content-Type', 'text/xml');
+  res.send(`<?xml version="1.0" encoding="UTF-8"?><Response>${inner}</Response>`);
+};
+
+const findForwardNumberForCaller = async (from) => {
+  const tail = last10(from);
+  if (tail.length < 10) return null;
+
+  const rows = await prisma.outreachCallLog.findMany({
+    where: {
+      mode: 'AI',
+      createdAt: { gte: new Date(Date.now() - 90 * 86400000) },
+      recipientPhone: { contains: tail.slice(-4) }, // cheap pre-filter, exact check below
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 50,
+    select: { tenantId: true, recipientPhone: true, tenant: { select: { isActive: true } } },
+  });
+  const hit = rows.find((r) => last10(r.recipientPhone) === tail);
+  if (!hit || !hit.tenant?.isActive) return null;
+
+  const setting = await prisma.outreachIncomingForward.findUnique({ where: { tenantId: hit.tenantId } });
+  const to = String(setting?.forwardNumber || '').replace(/[^\d+]/g, '');
+  return to ? { tenantId: hit.tenantId, to } : null;
+};
+
+router.post('/incoming', async (req, res) => {
+  try {
+    const from = req.body.From || '';
+    const target = await findForwardNumberForCaller(from);
+    console.log(`[Plivo Incoming] from=${from || '-'} tenant=${target?.tenantId || 'NONE'} forwardTo=${target?.to || 'NONE'}`);
+
+    if (!target) return xml(res, '<Hangup reason="rejected"/>');
+
+    const callerId = String(process.env.PLIVO_CALLER_ID || '').replace(/[^\d+]/g, '');
+    const actionUrl = `${process.env.PUBLIC_BASE_URL}/api/plivo/incoming-result?tenantId=${encodeURIComponent(target.tenantId)}`;
+    xml(res, `<Dial${callerId ? ` callerId="${callerId}"` : ''} timeout="30" action="${actionUrl}" method="POST"><Number>${target.to}</Number></Dial>`);
+  } catch (err) {
+    console.error('[Plivo Incoming Error]:', err.message);
+    xml(res, '<Hangup reason="rejected"/>');
+  }
+});
+
+router.post('/incoming-result', (req, res) => {
+  const { DialStatus, DialHangupCauseName, DialHangupCause, From } = req.body || {};
+  console.log(`[Plivo Incoming][tenant ${req.query.tenantId || '-'}] from=${From || '-'} dial=${DialStatus} cause=${DialHangupCauseName || DialHangupCause || '-'}`);
+  if (String(DialStatus || '').toLowerCase() === 'completed') return xml(res, '<Hangup/>');
+  xml(res, '<Speak>Sorry, the person you are trying to reach is not available right now. Please try again later.</Speak><Hangup/>');
+});
+
 export default router;

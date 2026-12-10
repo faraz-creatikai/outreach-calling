@@ -123,3 +123,14 @@ model OutreachCallLog {
   @@index([status])
   @@index([createdAt])
 }
+
+
+// Incoming call forwarding setting per tenant (separate from OutreachTenant)
+model OutreachIncomingForward {
+  id            String   @id @default(uuid())
+  tenantId      String   @unique // plain string ref to OutreachTenant.id
+  forwardNumber String? // E.164, null/blank = no forwarding
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
