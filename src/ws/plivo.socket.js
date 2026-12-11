@@ -30,6 +30,7 @@ const normalizeAgentLang = (v) => {
 const MAX_SENTENCES = num(process.env.REPLY_MAX_SENTENCES, 5); // safety cap only; the agent script decides the real length
 const OPENING_REPEAT_AFTER_MS = num(process.env.OPENING_REPEAT_AFTER_SEC, 5) * 1000; // silence after the opening line before it is said again (0 = off)
 const OPENING_MAX_REPEATS = num(process.env.OPENING_MAX_REPEATS, 1);
+const BACKCHANNEL_IGNORE_MS = num(process.env.BACKCHANNEL_IGNORE_MS, 1500); // a lone "haan"/"ok" is only ignored while this much AI speech is still left
 const LOW_CONFIDENCE = num(process.env.STT_LOW_CONFIDENCE, 0.6); // below this the LLM is told the transcript may be wrong
 const STOP_AFTER_QUESTION = process.env.STOP_AFTER_QUESTION === 'true'; // OFF by default: never cuts what the prompt wants said
 const SENTENCE_MIN_CHARS = Math.max(6, num(process.env.SENTENCE_MIN_CHARS, 14)); // shorter pieces are merged with the next sentence
@@ -45,8 +46,15 @@ const VOICE_RULES = `
 [PHONE CALL DELIVERY NOTES]
 The agent instructions above are the authority on what to say, the flow, the length of replies, the tone and the language. Follow them.
 - Your words are converted to speech: output plain speech only (no markdown, lists, emojis, symbols, brackets or stage directions). Never output a lone "." or "...".
-- The caller's text comes from automatic phone speech-to-text and can be wrong, cut off, or noise. If it does not make sense, ask the caller to repeat instead of assuming what they meant.
-- The opening greeting has already been spoken (it is the first assistant message). Do not repeat anything you have already said earlier in the call.`;
+- The caller's text comes from automatic phone speech-to-text, and real people do not speak in perfect sentences: expect short, partial, informal or slightly garbled replies. Interpret them using your last question:
+  - A short reply right after your question, such as "okay", "haan", "ji", "yes", "sure", "theek hai", "hmm", means YES / go ahead. "no", "nahi", "not now", "abhi nahi" means NO. (If your question offered a choice, or asked for a detail such as a name, number, place, budget, date or time, such a reply is NOT the answer: ask for it again.)
+  - "huh?", "what?", "sorry?", "pardon", "kya?", "hello?", "can you repeat" mean they did not catch you: repeat your last question once, shorter and in your own words. Do NOT restart your introduction and do NOT say your earlier lines again.
+  - If the words are slightly wrong but one meaning clearly fits your question, go with that meaning.
+  - If the words are unrelated to the call (background TV or noise, random phrases such as "next video"), ignore them and politely repeat your last question. But "thank you" or "bye" while the conversation is finishing is a normal goodbye: close politely.
+  - Guess the caller's INTENT, never invent FACTS: do not make up names, numbers, budgets, places, dates or times. If a detail is unclear, ask for just that detail again.
+  - Ask the caller to repeat only when no reasonable meaning fits.
+- The opening greeting has already been spoken (it is the first assistant message). Do not repeat anything you have already said earlier in the call.
+- Never say or suggest that there is a network, connection, line, signal or technical problem, and never blame the phone line. If you did not understand the caller, simply and politely ask them to repeat.`;
 
 // The agent "language" setting decides the language the call STARTS in and stays in. The prompt can change it later,
 // only when it explicitly says to (e.g. follow the caller's language).
@@ -616,15 +624,16 @@ export const initPlivoSocket = (wss) => {
             userText
           );
           const lowConf = turnInfo.avgConfidence != null && turnInfo.avgConfidence < LOW_CONFIDENCE;
-          // The caller said exactly the same thing as last turn: the STT is stuck on a word it cannot recognise
-          // (e.g. a place name heard as "See scheme" three times). Asking the same question again will not help.
+          // The caller said exactly the same real words as last turn (e.g. a place name heard as "See scheme" three
+          // times): asking the same question the same way again will not help. Short answers like "haan" / "yes" / "ok"
+          // are NOT checked: people legitimately repeat those.
           const norm = userText.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
-          const repeated = !!norm && norm === session.lastCallerNorm;
+          const repeated = !!norm && norm === session.lastCallerNorm && realWords(userText).length > 0;
           session.lastCallerNorm = norm;
           session.sttNote = repeated
-            ? '[TRANSCRIPT WARNING] The caller said exactly the same words as in their previous message, so the speech recognition is probably failing on a word they keep saying. Do not ask the question the same way again: ask them to say it differently or spell it out.'
+            ? '[NOTE] The caller said exactly the same words as in their previous message. Do not ask the question the same way again: ask them to say it differently or spell it out. Do not mention any network, line or technical problem.'
             : lowConf
-              ? '[TRANSCRIPT WARNING] The last caller message was transcribed with LOW confidence and may be wrong or cut off. Do not guess what they meant: if it does not clearly answer your last question, say you did not catch it and ask that same question again.'
+              ? '[NOTE] The last caller message may be unclear or cut off. Use your last question to work out the most likely meaning and continue if one meaning fits; if none fits, politely ask them to repeat. Do not invent details, and do not mention any network, line or technical problem.'
               : '';
           addUserText(userText);
 
@@ -758,8 +767,13 @@ export const initPlivoSocket = (wss) => {
 
         const aiBusy = isAiAudible() || session.isProcessing;
 
-        // Only a backchannel / pleasantry ("haan", "hmm", "ok", "namaste") while the AI is still talking/thinking: keep the AI going.
-        if (realWords(text).length === 0 && aiBusy) {
+        // A backchannel / pleasantry ("hmm", "haan", "ok", "namaste") is ignored ONLY while the AI is clearly in the middle
+        // of speaking (more than ~1.5 s of its audio still to play). Anything said near the end of the AI's sentence, or
+        // after it, is the caller's ANSWER ("haan", "yes", "theek hai") and must reach the AI. Previously such answers were
+        // dropped (they only appeared in the saved transcript), so the AI heard nothing, repeated itself, and when the caller
+        // said "hello?" it blamed the line.
+        const aiTalking = session.playingUntil - Date.now() > BACKCHANNEL_IGNORE_MS || session.pendingSpeech > 0;
+        if (realWords(text).length === 0 && aiTalking) {
           session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
           console.log(`[Plivo][${callId}] backchannel ignored: "${text}"`);
           return;
