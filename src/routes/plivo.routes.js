@@ -182,15 +182,17 @@ router.post('/hangup', async (req, res) => {
 // ============================================================================
 // INCOMING CALL FORWARDING
 // Plivo number's Application Answer URL = {PUBLIC_BASE_URL}/api/plivo/incoming (POST)
-// Tenant = the one that most recently called this caller (last 10 digits). Destination always comes from the DB.
-// No tenant / inactive / blank forward number => call rejected (not answered, no cost).
+// Tenant = the one that most recently called this caller (last 10 digits).
+// Destination = that tenant's ACTIVE incoming number (from the DB, never from the URL).
+// No tenant / inactive / no active number => call rejected (not answered, no cost).
+// Every matched callback is written to OutreachIncomingCallLog.
 // ============================================================================
 const xml = (res, inner) => {
   res.set('Content-Type', 'text/xml');
   res.send(`<?xml version="1.0" encoding="UTF-8"?><Response>${inner}</Response>`);
 };
 
-const findForwardNumberForCaller = async (from) => {
+const findCallerContext = async (from) => {
   const tail = last10(from);
   if (tail.length < 10) return null;
 
@@ -202,37 +204,94 @@ const findForwardNumberForCaller = async (from) => {
     },
     orderBy: { createdAt: 'desc' },
     take: 50,
-    select: { tenantId: true, recipientPhone: true, tenant: { select: { isActive: true } } },
+    select: {
+      tenantId: true,
+      recipientPhone: true,
+      recipientName: true,
+      externalCustomerId: true,
+      tenant: { select: { isActive: true } },
+    },
   });
   const hit = rows.find((r) => last10(r.recipientPhone) === tail);
   if (!hit || !hit.tenant?.isActive) return null;
+  return { tenantId: hit.tenantId, callerName: hit.recipientName || null, customerId: hit.externalCustomerId || null };
+};
 
-  const setting = await prisma.outreachIncomingForward.findUnique({ where: { tenantId: hit.tenantId } });
-  const to = String(setting?.forwardNumber || '').replace(/[^\d+]/g, '');
-  return to ? { tenantId: hit.tenantId, to } : null;
+// A logging problem must never break a live call
+const writeIncomingLog = async (callUuid, data) => {
+  try {
+    if (callUuid) {
+      await prisma.outreachIncomingCallLog.upsert({ where: { callUuid }, update: {}, create: { callUuid, ...data } });
+    } else {
+      await prisma.outreachIncomingCallLog.create({ data });
+    }
+  } catch (err) {
+    console.error('[Plivo Incoming] log error:', err.message);
+  }
 };
 
 router.post('/incoming', async (req, res) => {
   try {
     const from = req.body.From || '';
-    const target = await findForwardNumberForCaller(from);
-    console.log(`[Plivo Incoming] from=${from || '-'} tenant=${target?.tenantId || 'NONE'} forwardTo=${target?.to || 'NONE'}`);
+    const callUuid = req.body.CallUUID || null;
 
-    if (!target) return xml(res, '<Hangup reason="rejected"/>');
+    const ctx = await findCallerContext(from);
+    const active = ctx
+      ? await prisma.outreachIncomingNumber.findFirst({ where: { tenantId: ctx.tenantId, isActive: true } })
+      : null;
+    const to = active ? String(active.number).replace(/[^\d+]/g, '') : '';
+    console.log(`[Plivo Incoming] from=${from || '-'} tenant=${ctx?.tenantId || 'NONE'} forwardTo=${to || 'NONE'}`);
+
+    if (ctx) {
+      await writeIncomingLog(callUuid, {
+        tenantId: ctx.tenantId,
+        fromNumber: from,
+        callerName: ctx.callerName,
+        externalCustomerId: ctx.customerId,
+        forwardedToName: active?.name || null,
+        forwardedToNumber: to || null,
+        outcome: to ? 'RINGING' : 'REJECTED',
+      });
+    }
+
+    if (!to) return xml(res, '<Hangup reason="rejected"/>');
 
     const callerId = String(process.env.PLIVO_CALLER_ID || '').replace(/[^\d+]/g, '');
-    const actionUrl = `${process.env.PUBLIC_BASE_URL}/api/plivo/incoming-result?tenantId=${encodeURIComponent(target.tenantId)}`;
-    xml(res, `<Dial${callerId ? ` callerId="${callerId}"` : ''} timeout="30" action="${actionUrl}" method="POST"><Number>${target.to}</Number></Dial>`);
+    const actionUrl = `${process.env.PUBLIC_BASE_URL}/api/plivo/incoming-result?tenantId=${encodeURIComponent(ctx.tenantId)}`;
+    xml(res, `<Dial${callerId ? ` callerId="${callerId}"` : ''} timeout="30" action="${actionUrl}" method="POST"><Number>${to}</Number></Dial>`);
   } catch (err) {
     console.error('[Plivo Incoming Error]:', err.message);
     xml(res, '<Hangup reason="rejected"/>');
   }
 });
 
-router.post('/incoming-result', (req, res) => {
-  const { DialStatus, DialHangupCauseName, DialHangupCause, From } = req.body || {};
-  console.log(`[Plivo Incoming][tenant ${req.query.tenantId || '-'}] from=${From || '-'} dial=${DialStatus} cause=${DialHangupCauseName || DialHangupCause || '-'}`);
-  if (String(DialStatus || '').toLowerCase() === 'completed') return xml(res, '<Hangup/>');
+router.post('/incoming-result', async (req, res) => {
+  const b = req.body || {};
+  const callUuid = b.CallUUID || b.DialALegUUID || null;
+  const status = String(b.DialStatus || '').toLowerCase();
+  const answered = status === 'completed';
+  const dur = parseInt(b.DialBLegDuration ?? b.DialBLegBillDuration ?? b.Duration, 10);
+
+  console.log(`[Plivo Incoming][tenant ${req.query.tenantId || '-'}] from=${b.From || '-'} dial=${status || '-'} cause=${b.DialHangupCauseName || b.DialHangupCause || '-'} dur=${Number.isFinite(dur) ? dur : '-'}`);
+  console.log('[Plivo Incoming] result body:', JSON.stringify(b));
+
+  if (callUuid) {
+    try {
+      await prisma.outreachIncomingCallLog.updateMany({
+        where: { callUuid },
+        data: {
+          outcome: answered ? 'ANSWERED' : 'NOT_ANSWERED',
+          dialStatus: status || null,
+          hangupCause: b.DialHangupCauseName || b.DialHangupCause || null,
+          durationSec: Number.isFinite(dur) ? dur : null,
+        },
+      });
+    } catch (err) {
+      console.error('[Plivo Incoming] log update error:', err.message);
+    }
+  }
+
+  if (answered) return xml(res, '<Hangup/>');
   xml(res, '<Speak>Sorry, the person you are trying to reach is not available right now. Please try again later.</Speak><Hangup/>');
 });
 

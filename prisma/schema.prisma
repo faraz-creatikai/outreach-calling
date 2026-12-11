@@ -125,12 +125,42 @@ model OutreachCallLog {
 }
 
 
-// Incoming call forwarding setting per tenant (separate from OutreachTenant)
-model OutreachIncomingForward {
-  id            String   @id @default(uuid())
-  tenantId      String   @unique // plain string ref to OutreachTenant.id
-  forwardNumber String? // E.164, null/blank = no forwarding
+//Incoming: Forward numbers a tenant can choose from (only one isActive per tenant at a time)
+
+model OutreachIncomingNumber {
+  id       String  @id @default(uuid())
+  tenantId String // plain string ref to OutreachTenant.id
+  name     String // who this number belongs to, e.g. "Rahul - Sales"
+  number   String // +E.164
+  isActive Boolean @default(false)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@unique([tenantId, number])
+  @@index([tenantId, isActive])
+}
+
+// One row per callback received from a customer we previously called
+model OutreachIncomingCallLog {
+  id                 String  @id @default(uuid())
+  tenantId           String
+  callUuid           String? @unique
+  fromNumber         String
+  callerName         String?
+  externalCustomerId String?
+
+  // snapshot, so the log stays readable even if the number is edited/deleted later
+  forwardedToName   String?
+  forwardedToNumber String?
+
+  outcome     String // RINGING | ANSWERED | NOT_ANSWERED | REJECTED
+  dialStatus  String?
+  hangupCause String?
+  durationSec Int?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tenantId, createdAt])
 }
