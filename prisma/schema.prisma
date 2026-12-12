@@ -115,6 +115,9 @@ model OutreachCallLog {
   notes            String? @db.Text
   estimatedCostInr Float   @default(0)
 
+  costBreakdown    Json?
+  telephonyCostInr Float?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

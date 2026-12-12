@@ -285,6 +285,7 @@ export const initPlivoSocket = (wss) => {
         messages: [{ role: 'system', content: systemPrompt }],
         transcript: [],
         totalCostInr: 0,
+        cost: { llm: 0, tts: 0, stt: 0 }, // INR per tool; saved as costBreakdown when the call ends
         sttNote: '', // per-turn hint when the last transcript looks unreliable
         lastCallerActivityAt: 0, // last time the caller was heard talking (speech start / partial / final)
         lastCallerNorm: '', // previous caller transcript (normalised), to spot an STT that is stuck on one word
@@ -384,6 +385,7 @@ export const initPlivoSocket = (wss) => {
             const tts = await ttsPromise;
             if (!tts) return;
             session.totalCostInr += tts.costInr || 0;
+            session.cost.tts += tts.costInr || 0;
             if (gen !== session.speechGeneration || !isOpen() || !tts.audioBase64) return;
 
             const pcm8k = downsample24kWavTo8kPcm(tts.audioBase64);
@@ -646,6 +648,7 @@ export const initPlivoSocket = (wss) => {
             },
           });
           session.totalCostInr += llm.costInr || 0;
+          session.cost.llm += llm.costInr || 0;
 
           // flush the tail (skip a sentence cut off mid-way by the token limit)
           const tailFound = stripControl(pending);
@@ -778,7 +781,8 @@ export const initPlivoSocket = (wss) => {
         // that last (formatted) transcript is delivered during Terminate. Also stops STT billing.
         const summary = await stt.terminate().catch(() => null);
         const sttSeconds = summary?.sessionSeconds ?? Math.round((Date.now() - s.startedAt) / 1000);
-        s.totalCostInr += estimateSttCostInr(sttSeconds);
+        s.cost.stt = estimateSttCostInr(sttSeconds);
+        s.totalCostInr += s.cost.stt;
 
         const durationSec = Math.max(1, Math.round((Date.now() - s.startedAt) / 1000));
         await prisma.outreachCallLog
@@ -789,7 +793,9 @@ export const initPlivoSocket = (wss) => {
               durationSec,
               transcript: s.transcript,
               ...(s.endReason && { notes: s.endReason }),
-              estimatedCostInr: Number(s.totalCostInr.toFixed(6)),
+              // increment, not set: the Plivo telephony cost may already have been added by the hangup callback
+              estimatedCostInr: { increment: Number(s.totalCostInr.toFixed(6)) },
+              costBreakdown: { llm: Number(s.cost.llm.toFixed(6)), tts: Number(s.cost.tts.toFixed(6)), stt: Number(s.cost.stt.toFixed(6)) },
             },
           })
           .catch(() => {});

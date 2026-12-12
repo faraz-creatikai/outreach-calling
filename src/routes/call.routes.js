@@ -3,6 +3,7 @@ import prisma from '../config/prisma.js';
 import ApiError from '../utils/ApiError.js';
 import { tenantAuth } from '../middlewares/tenantAuth.js';
 import { placePlivoOutboundCall } from '../services/plivo.service.js';
+import { buildCallReport } from '../services/callReport.service.js';
 
 const router = Router();
 router.use(tenantAuth());
@@ -113,6 +114,16 @@ router.get('/', async (req, res, next) => {
     });
 
     res.json({ success: true, data: logs });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Report for the call-logs page: filters + pagination + KPIs + charts + cost split per tool.
+// (must stay ABOVE '/:id', otherwise "report" would be read as a call id)
+router.get('/report', async (req, res, next) => {
+  try {
+    res.json(await buildCallReport(req.tenant.id, req.query));
   } catch (err) {
     next(err);
   }

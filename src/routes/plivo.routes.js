@@ -37,7 +37,7 @@ router.post('/answer', async (req, res) => {
           ...(callUuid && { externalCallId: callUuid }),
         },
       })
-      .catch(() => {});
+      .catch(() => { });
   }
 
   res.set('Content-Type', 'text/xml');
@@ -87,7 +87,7 @@ router.post('/transfer-result', async (req, res) => {
   if (callId && DialStatus && String(DialStatus).toLowerCase() !== 'completed') {
     await prisma.outreachCallLog
       .update({ where: { id: callId }, data: { notes: `Transfer FAILED: ${DialStatus} (${DialHangupCauseName || DialHangupCause || 'unknown'})` } })
-      .catch(() => {});
+      .catch(() => { });
   }
   res.set('Content-Type', 'text/xml');
   res.send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
@@ -106,7 +106,7 @@ router.post('/recording', async (req, res) => {
         where: { id: callId },
         data: { recordingUrl: recordUrl },
       })
-      .catch(() => {});
+      .catch(() => { });
   }
 
   res.sendStatus(200);
@@ -149,7 +149,31 @@ router.post('/hangup', async (req, res) => {
           ...(duration > 0 && { durationSec: duration }),
         },
       })
-      .catch(() => {});
+      .catch(() => { });
+
+    // Telephony (Plivo carrier) cost. Plivo's hangup callback carries the billed duration and the call cost (USD);
+    // if the cost field is missing, PLIVO_INR_PER_MIN (optional .env) is used as an estimate. "telephonyCostInr: null"
+    // in the where makes this run only once, even if Plivo repeats the callback.
+    {
+      const costUsd = Number(req.body.TotalCost);
+      const billSec = Number(req.body.BillDuration || req.body.Duration || 0);
+      const usdToInr = Number(process.env.USD_TO_INR) || 88;
+      const perMinInr = Number(process.env.PLIVO_INR_PER_MIN) || 0;
+      let telephonyInr = null;
+      if (Number.isFinite(costUsd) && costUsd !== 0) telephonyInr = Math.abs(costUsd) * usdToInr;
+      else if (perMinInr > 0 && billSec > 0) telephonyInr = Math.ceil(billSec / 60) * perMinInr;
+      console.log(
+        `[Plivo Hangup][${callId}] telephony cost fields: BillDuration=${req.body.BillDuration ?? '-'} BillRate=${req.body.BillRate ?? '-'} TotalCost=${req.body.TotalCost ?? '-'} -> ${telephonyInr === null ? 'not tracked' : 'INR ' + telephonyInr.toFixed(4)}`
+      );
+      if (telephonyInr !== null) {
+        await prisma.outreachCallLog
+          .updateMany({
+            where: { id: callId, telephonyCostInr: null },
+            data: { telephonyCostInr: telephonyInr, estimatedCostInr: { increment: telephonyInr } },
+          })
+          .catch((e) => console.error('[Plivo Hangup] telephony cost save failed:', e.message));
+      }
+    }
 
     // Safety net: if no recording URL arrived after ~10s, fetch it from Plivo directly
     if (duration > 0) {
@@ -171,7 +195,7 @@ router.post('/hangup', async (req, res) => {
     // Tell the tenant's CRM the call is over (tenant webhookUrl). Fire-and-forget: can never affect this callback.
     // Answered call: wait a little so the transcript, end reason and recording URL are saved first.
     // Unanswered / failed call: nothing more will be saved, send right away.
-    setTimeout(() => sendCallWebhook(callId).catch(() => {}), duration > 0 ? 15000 : 0);
+    setTimeout(() => sendCallWebhook(callId).catch(() => { }), duration > 0 ? 15000 : 0);
   }
 
   res.sendStatus(200);
