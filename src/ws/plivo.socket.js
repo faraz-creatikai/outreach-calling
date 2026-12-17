@@ -85,11 +85,10 @@ const buildControlRules = ({ hasTransfer }) => `
 [CALL CONTROL]
 - Every turn you can see [CALL CLOCK] with the elapsed call time. If the script gives a time limit or says when to end the call, follow it using that clock.
 - To END the call: say your polite closing line, then put the exact token [END_CALL] at the very end of that same reply. Use it only when the call is really finished (goal done, caller not interested or asks to stop, or the script's time is reached).
-${
-  hasTransfer
+${hasTransfer
     ? '- To TRANSFER the call to a human: say one short line telling the caller you are connecting them, then put the exact token [TRANSFER_CALL] at the very end of that reply. Use it when the script says to transfer, or the caller asks for a human / team member.'
     : '- Call transfer is NOT available on this call. Never use [TRANSFER_CALL]; if the caller asks for a human, say politely that the team will call them back.'
-}
+  }
 - Never say, explain or mention these tokens. Never use them in the middle of normal conversation.`;
 
 const FAREWELL = {
@@ -117,7 +116,8 @@ const BACKCHANNEL = new Set([
   'namaste', 'namaskar', 'namashkar', 'hi', 'hii', 'hey', 'hlo', 'नमस्ते', 'नमस्कार', 'हाय', 'हेल्लो',
 ]);
 const BARGE_IN_MIN_WORDS = Math.max(1, Number(process.env.BARGE_IN_MIN_WORDS) || 2);
-const BARGE_IN_MIN_CONF = 0.72; // ignore low-confidence noise while AI is speaking
+const BARGE_IN_MIN_CONF = 0.55; // blocks low-confidence noise, allows normal 8 kHz Hinglish speech
+const BARGE_IN_SINGLE_WORD_CONF = 0.78; // allows a crisp 1-word final like "Ruko" / "Nahi" without tripping on noise
 
 // Loudness of one 16-bit PCM frame in dBFS (0 = full scale, about -90 = digital silence). Diagnostics only: the audio
 // itself is never modified.
@@ -552,11 +552,11 @@ export const initPlivoSocket = (wss) => {
           // so flag the transfer, then close our side of the stream.
           pendingTransfers.add(callId);
           session.endReason = `Transferred to ${transferNumber} (${reason})`;
-          setTimeout(() => { try { ws.close(); } catch (_) {} }, 300);
+          setTimeout(() => { try { ws.close(); } catch (_) { } }, 300);
         } catch (e) {
           console.error('[Plivo Transfer Error]:', e.message || e);
           session.finishing = false; // transfer failed: stay on the call
-          await speakText(HANDOFF_FAILED[session.liveLang] || HANDOFF_FAILED.hi).catch(() => {});
+          await speakText(HANDOFF_FAILED[session.liveLang] || HANDOFF_FAILED.hi).catch(() => { });
         }
       };
 
@@ -566,7 +566,7 @@ export const initPlivoSocket = (wss) => {
         session.finishing = true; // stop reacting to the caller while we wrap up
         triggerBargeIn(); // cut whatever the AI is saying / generating
         const lang = session.liveLang;
-        await speakText(kind === 'transfer' ? HANDOFF[lang] || HANDOFF.hi : FAREWELL[lang] || FAREWELL.hi).catch(() => {});
+        await speakText(kind === 'transfer' ? HANDOFF[lang] || HANDOFF.hi : FAREWELL[lang] || FAREWELL.hi).catch(() => { });
         await waitForPlayback();
         if (session.closing) return;
         if (kind === 'transfer') {
@@ -721,8 +721,16 @@ export const initPlivoSocket = (wss) => {
         session.lastCallerActivityAt = Date.now();
         if (session.closing || session.finishing || bargeLatched) return;
         if (!(isAiAudible() || session.isProcessing)) return;
-        const confident = turnInfo.avgConfidence != null && turnInfo.avgConfidence >= BARGE_IN_MIN_CONF;
-        if (confident && realWords(turnInfo.text).length >= BARGE_IN_MIN_WORDS) {
+
+        const words = realWords(turnInfo.text);
+        const conf = turnInfo.avgConfidence;
+        // Stop immediately on 2+ real words with decent confidence,
+        // or 3+ real words even if partial confidence is still settling/null
+        const clearPartial =
+          (words.length >= BARGE_IN_MIN_WORDS && conf != null && conf >= BARGE_IN_MIN_CONF) ||
+          (words.length >= BARGE_IN_MIN_WORDS + 1 && (conf == null || conf >= 0.45));
+
+        if (clearPartial) {
           bargeLatched = true;
           triggerBargeIn();
         }
@@ -752,14 +760,18 @@ export const initPlivoSocket = (wss) => {
 
         const aiBusy = isAiAudible() || session.isProcessing;
 
-        // Only applies while AI is speaking/thinking: ignore backchannels, 1-word slips, and low-confidence noise.
+        // Only applies while AI is speaking/thinking (AI-silent listening path is untouched)
         if (aiBusy && !alreadyCut) {
           const words = realWords(text);
-          const lowConf = turnInfo.avgConfidence != null && turnInfo.avgConfidence < BARGE_IN_MIN_CONF;
-          if (words.length < BARGE_IN_MIN_WORDS || lowConf) {
+          const conf = turnInfo.avgConfidence;
+          const isMultiWord = words.length >= BARGE_IN_MIN_WORDS && (conf == null || conf >= 0.5);
+          const isClearSingleWord =
+            words.length === 1 && words[0].length >= 3 && conf != null && conf >= BARGE_IN_SINGLE_WORD_CONF;
+
+          if (!isMultiWord && !isClearSingleWord) {
             session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
             console.log(
-              `[Plivo][${callId}] ignored barge-in (words=${words.length}, conf=${turnInfo.avgConfidence?.toFixed(2) ?? 'n/a'}): "${text}"`
+              `[Plivo][${callId}] ignored barge-in (words=${words.length}, conf=${conf?.toFixed(2) ?? 'n/a'}): "${text}"`
             );
             return;
           }
@@ -775,7 +787,7 @@ export const initPlivoSocket = (wss) => {
         if (session.sttDown || session.closing) return;
         session.sttDown = true;
         triggerBargeIn();
-        await speakText(STT_DOWN_APOLOGY[session.liveLang] || STT_DOWN_APOLOGY.hi).catch(() => {});
+        await speakText(STT_DOWN_APOLOGY[session.liveLang] || STT_DOWN_APOLOGY.hi).catch(() => { });
       });
 
       stt.start();
@@ -809,7 +821,7 @@ export const initPlivoSocket = (wss) => {
               costBreakdown: { llm: Number(s.cost.llm.toFixed(6)), tts: Number(s.cost.tts.toFixed(6)), stt: Number(s.cost.stt.toFixed(6)) },
             },
           })
-          .catch(() => {});
+          .catch(() => { });
       });
 
       let loggedFirstFrame = false;
