@@ -105,16 +105,18 @@ const HANDOFF_FAILED = {
   en: "Sorry, I couldn't transfer you right now. Our team will call you back shortly.",
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const bytesToMs = (bytes) => bytes / 16; // 8kHz * 16-bit mono = 16 bytes per ms
 
 // ============================================================================
 // BARGE-IN (STT -> TTS INTERRUPTION) CONSTRAINTS — tweak here directly
 // ============================================================================
 const BARGE_IN_ENABLED = true; // set false to prevent the caller from ever interrupting mid-sentence
-const BARGE_IN_ON_PARTIAL = true; // set false to only allow clear finished sentences (finals) to interrupt
-const BARGE_IN_MIN_WORDS = Math.max(1, Number(process.env.BARGE_IN_MIN_WORDS) || 2);
-const BARGE_IN_MIN_CONF = 0.68; // minimum avg STT confidence to stop TTS mid-speech
-const BARGE_IN_SINGLE_WORD_CONF = 0.85; // strict bar for 1-word final interrupts (e.g. crisp "Nahi", "Ruko")
-const FOREGROUND_SPEECH_WINDOW_MS = 2000; // audio must have crossed speech SNR within this window (covers turn silence)
+const BARGE_IN_ON_PARTIAL = false; // wait for a confirmed final turn so early mumbles never cut TTS
+const BARGE_IN_MIN_WORDS = Math.max(1, num(process.env.BARGE_IN_MIN_WORDS, 2));
+const BARGE_IN_MIN_CHARS = 6; // total non-backchannel characters required (blocks tiny fragments)
+const BARGE_IN_MIN_CONF = 0.75; // minimum avg STT confidence to stop TTS mid-speech
+const BARGE_IN_MIN_DB = -36; // post-highpass, pre-gain voice volume required to interrupt (blocks soft mumbles)
+const FOREGROUND_SPEECH_WINDOW_MS = 1800; // audio must have crossed speech threshold within this window
 const SILENT_NOISE_DROP_CONF = 0.35; // when AI is silent, drop 1-word low-confidence noise hallucinations
 
 // Short acknowledgements ("haan", "hmm", "ok", "ji"...) must NOT make the AI stop talking.
@@ -127,24 +129,23 @@ const BACKCHANNEL = new Set([
 ]);
 
 // ============================================================================
-// PRE-STT AUDIO CONDITIONING (VOLUME BOOST + HIGH-PASS + SOFT NOISE GATE)
+// PRE-STT AUDIO CONDITIONING (HIGH-PASS + GENTLE QUIET-CALLER BOOST)
 // Applied ONLY to audio sent to STT (never to what the caller hears or Plivo records).
-//   1. ~100 Hz high-pass filter -> cuts 50 Hz hum, fan, and road rumble
+//   1. ~100 Hz high-pass filter -> cuts 50 Hz hum, fan, and road rumble without chopping speech
 //   2. Adaptive noise-floor tracker -> calibrates quickly to quiet or noisy lines
-//   3. Quiet-caller gain -> lifts soft voices toward -18 dBFS (up to 8x / +18 dB)
-//   4. Soft noise gate -> pushes background-only frames down by -12 dB (0.25x)
-//      with a 280 ms hangover so word endings are never clipped
+//   3. Gentle quiet-caller boost -> lifts soft voices toward -23 dBFS (max 3x / +9.5 dB);
+//      normal speech & background stay at 1x (AssemblyAI voice_focus handles noise isolation alone)
 // Kill switch for gain boost: STT_AUTO_GAIN=false in .env
 // ============================================================================
 const AUTO_GAIN = process.env.STT_AUTO_GAIN !== 'false';
 const HIGHPASS_ALPHA = 0.925; // ~103 Hz one-pole high-pass at 8 kHz
-const GAIN_TARGET_DB = -18; // target STT speech loudness (louder than old -24 dBFS)
-const GAIN_MAX = 8; // max boost (~+18 dB) for quiet callers
-const GAIN_MIN = 1.25; // gentle +2 dB lift for normal callers
-const SPEECH_MIN_DB = -52; // absolute floor below which audio is silence
-const SPEECH_MARGIN_DB = 10; // dB above tracked noise floor required to count as foreground speech
-const NOISE_ATTENUATION = 0.25; // ~ -12 dB suppression during background-only frames (avoids hard-zero VAD issues)
-const GATE_HOLD_MS = 280; // keeps gate open briefly after speech stops so trailing consonants stay intact
+const GAIN_TARGET_DB = -23; // gentle speech target so mumbles aren't turned into shouts
+const GAIN_MAX = 3; // cap at +9.5 dB instead of +18 dB
+const GAIN_MIN = 1; // leave normal speech untouched
+const SPEECH_MIN_DB = -45; // ignore faint mumbles/breaths below -45 dBFS
+const SPEECH_MARGIN_DB = 12; // must sit clearly above tracked ambient noise floor
+const NOISE_ATTENUATION = 1; // 1 = software noise gate OFF (avoids fighting AssemblyAI voice_focus)
+const GATE_HOLD_MS = 200; // smooth gain release after speech stops
 
 const createAudioProcessor = () => {
   let gain = 1;
@@ -156,7 +157,7 @@ const createAudioProcessor = () => {
 
   return (pcm) => {
     const n = pcm.length >> 1;
-    if (!n) return { pcm, rawDb: -100, floorDb, isSpeech: false };
+    if (!n) return { pcm, rawDb: -100, hpDb: -100, floorDb, isSpeech: false };
 
     // 1) High-pass filter + RMS calculation in one pass
     const hp = new Float32Array(n);
@@ -193,7 +194,7 @@ const createAudioProcessor = () => {
       floorDb = Math.min(-36, Math.max(-70, floorDb));
     }
 
-    // 3) Foreground speech detection + smooth gain / soft noise gate
+    // 3) Foreground speech detection + gentle gain smoothing
     const isSpeech = db > SPEECH_MIN_DB && db > floorDb + SPEECH_MARGIN_DB;
     const frameMs = bytesToMs(pcm.length);
 
@@ -202,11 +203,10 @@ const createAudioProcessor = () => {
       const want = AUTO_GAIN
         ? Math.min(GAIN_MAX, Math.max(GAIN_MIN, 10 ** ((GAIN_TARGET_DB - db) / 20)))
         : 1;
-      gain += (want - gain) * (want < gain ? 0.55 : 0.35);
+      gain += (want - gain) * (want < gain ? 0.55 : 0.3);
     } else if (holdMs > 0) {
       holdMs = Math.max(0, holdMs - frameMs);
-      const minHoldGain = AUTO_GAIN ? GAIN_MIN : 1;
-      gain = Math.max(minHoldGain, gain * 0.94);
+      gain = Math.max(GAIN_MIN, gain * 0.92);
     } else {
       gain += (NOISE_ATTENUATION - gain) * 0.25;
     }
@@ -218,7 +218,7 @@ const createAudioProcessor = () => {
       out.writeInt16LE(v > 32767 ? 32767 : v < -32768 ? -32768 : v, i << 1);
     }
 
-    return { pcm: out, rawDb, floorDb, isSpeech };
+    return { pcm: out, rawDb, hpDb: db, floorDb, isSpeech };
   };
 };
 
@@ -263,8 +263,6 @@ const downsample24kWavTo8kPcm = (wavBase64) => {
   }
   return pcm8k;
 };
-
-const bytesToMs = (bytes) => bytes / 16; // 8kHz * 16-bit mono = 16 bytes per ms
 
 // 8kHz 16-bit PCM -> ~160ms slices so Plivo can clear its queue cleanly on barge-in
 const CHUNK_BYTES_160MS = 320 * 2 * 4;
@@ -337,7 +335,9 @@ export const initPlivoSocket = (wss) => {
         cost: { llm: 0, tts: 0, stt: 0 }, // INR per tool; saved as costBreakdown when the call ends
         sttNote: '', // per-turn hint when the last transcript looks unreliable
         lastCallerActivityAt: 0, // last time the caller was heard talking (speech start / partial / final)
-        lastSpeechAudioAt: 0, // last time caller audio clearly crossed adaptive speech SNR
+        lastSpeechAudioAt: 0, // last time caller audio crossed adaptive speech SNR
+        lastLoudSpeechAt: 0, // last time pre-gain voice audio reached intentional barge-in volume
+        recentHpDb: -100, // decaying recent voice peak (diagnostics)
         lastFloorDb: -58, // latest tracked noise floor (diagnostics)
         lastCallerNorm: '', // previous caller transcript (normalised), to spot an STT that is stuck on one word
 
@@ -363,23 +363,19 @@ export const initPlivoSocket = (wss) => {
       const isOpen = () => ws.readyState === ws.OPEN;
       const hasForegroundSpeech = () =>
         Date.now() - session.lastSpeechAudioAt <= FOREGROUND_SPEECH_WINDOW_MS;
+      const hasLoudSpeech = () =>
+        Date.now() - session.lastLoudSpeechAt <= FOREGROUND_SPEECH_WINDOW_MS;
 
-      const isClearBargeIn = (turnInfo, isFinal = false) => {
+      const isClearBargeIn = (turnInfo, isFinal = true) => {
         if (!BARGE_IN_ENABLED) return false;
         const words = realWords(turnInfo.text);
-        if (words.length === 0) return false;
-        if (!hasForegroundSpeech()) return false;
+        if (words.length < BARGE_IN_MIN_WORDS) return false;
+        if (words.join('').length < BARGE_IN_MIN_CHARS) return false;
+        if (!hasLoudSpeech()) return false;
 
         const conf = turnInfo.avgConfidence;
-        // Multi-word interruption (partials and finals)
-        if (words.length >= BARGE_IN_MIN_WORDS) {
-          return conf == null || conf >= BARGE_IN_MIN_CONF;
-        }
-        // Single-word interruption ONLY on a final turn, and only if loud, clear & high-confidence (e.g. "Nahi", "Ruko")
-        if (isFinal && words.length === 1 && words[0].length >= 3) {
-          return conf != null && conf >= BARGE_IN_SINGLE_WORD_CONF;
-        }
-        return false;
+        if (conf == null) return isFinal; // never trust un-scored partials; allow scored/formatted finals if volume+words pass
+        return conf >= BARGE_IN_MIN_CONF;
       };
 
       const triggerBargeIn = () => {
@@ -809,7 +805,7 @@ export const initPlivoSocket = (wss) => {
 
         const aiBusy = isAiAudible() || session.isProcessing;
 
-        // While AI is speaking or thinking: ignore backchannels, background noise, and unclear speech.
+        // While AI is speaking or thinking: ignore backchannels, background noise, and soft mumbles.
         if (aiBusy && !alreadyCut) {
           if (realWords(text).length === 0) {
             session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
@@ -819,7 +815,7 @@ export const initPlivoSocket = (wss) => {
           if (!isClearBargeIn(turnInfo, true)) {
             const confStr = turnInfo.avgConfidence == null ? 'n/a' : turnInfo.avgConfidence.toFixed(2);
             console.log(
-              `[Plivo][${callId}] ignored noisy/unclear barge-in (conf=${confStr}, fg=${hasForegroundSpeech()}, floor=${session.lastFloorDb.toFixed(0)}): "${text}"`
+              `[Plivo][${callId}] ignored noisy/mumble barge-in (conf=${confStr}, loud=${hasLoudSpeech()}, voice=${session.recentHpDb.toFixed(0)} dBFS, floor=${session.lastFloorDb.toFixed(0)} dBFS): "${text}"`
             );
             return;
           }
@@ -914,10 +910,16 @@ export const initPlivoSocket = (wss) => {
               console.log(`[Plivo][${callId}] first media frame: ${pcm.length} bytes (${bytesToMs(pcm.length)}ms)`);
             }
 
-            // 8 kHz s16le -> high-pass + adaptive quiet-caller boost + soft noise gate -> AssemblyAI
-            const { pcm: conditioned, rawDb, floorDb, isSpeech } = processAudio(pcm);
+            // 8 kHz s16le -> high-pass + gentle quiet-caller boost -> AssemblyAI
+            const { pcm: conditioned, rawDb, hpDb, floorDb, isSpeech } = processAudio(pcm);
+            const frameMs = bytesToMs(pcm.length);
             session.lastFloorDb = floorDb;
+            session.recentHpDb =
+              hpDb > session.recentHpDb
+                ? hpDb
+                : Math.max(-100, session.recentHpDb - frameMs * 0.015);
             if (isSpeech) session.lastSpeechAudioAt = Date.now();
+            if (isSpeech && hpDb >= BARGE_IN_MIN_DB) session.lastLoudSpeechAt = Date.now();
             stt.sendAudio(conditioned);
 
             // level meter (read-only on raw input): frames quieter than -55 dBFS are line silence
