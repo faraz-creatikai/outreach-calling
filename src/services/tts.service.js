@@ -16,26 +16,34 @@ export const toSpeakable = (input = '') => {
     .replace(/[*_`#~>|]+/g, ' ') // markdown
     .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, ' ') // emoji
     .replace(/[\u200B\u200C\u2060\uFEFF]/g, '')
-    .replace(/\u2026|\.{2,}/g, ', ') // "..." / "…" -> short pause, never a spoken "dot"
-    .replace(/\s+[-\u2013\u2014]+\s+|[\u2013\u2014]/g, ', ') // dashes -> pause
-    .replace(/(?<=\d),(?=\d)/g, ''); // 20,000 / 2,00,000 -> 20000 / 200000
+    .replace(/\u2026|\.{2,}/g, ' ') // "..." / "…" -> space instead of injecting stray commas
+    .replace(/\s+[-\u2013\u2014]+\s+|[\u2013\u2014]/g, ' ') // dashes -> clean pause
+    .replace(/(?<=\d),(?=\d)/g, '') // 20,000 / 2,00,000 -> 20000 / 200000
+    .replace(/\bRs\.\s*/gi, 'Rupees ')
+    .replace(/\b(Mr|Mrs|Ms|Dr|Pvt|Ltd|Sq|Ft|Sec|No|St|approx|etc|vs)\./gi, '$1');
 
   const hasDevanagari = /[\u0900-\u097F]/.test(t);
-  // a number followed by a full stop ("... 20000.") gets read as "20000 dot": use the danda / nothing instead
-  t = t.replace(/(\d)\.(?=\s|$)/g, `$1${hasDevanagari ? '।' : ''}`);
+  if (hasDevanagari) {
+    // Hindi TTS can pronounce ASCII "." as "dot"; replace sentence-ending "." with Devanagari danda
+    t = t.replace(/\.(?=\s|$)/g, '।');
+  } else {
+    // a number followed by a full stop ("... 20000.") gets read as "20000 dot"
+    t = t.replace(/(\d)\.(?=\s|$)/g, '$1');
+  }
 
   t = t
     .replace(/\s+([,.;:!?।])/g, '$1') // "है ." -> "है."
-    .replace(/([!?।,;:.])\1+/g, '$1') // "!!" "??" ",," ".." (e.g. "Namaste. [END_CALL]." -> "Namaste..")
+    .replace(/([!?।,;:.])\1+/g, '$1') // "!!" "??" ",," ".."
     .replace(/[,;:]+\s*([.!?।])/g, '$1') // ",." -> "."
+    .replace(/([.!?।])\s*[,;:]+/g, '$1') // ".," / "।," -> "." / "।"
     .replace(/(?:^|\s)[.,;:!?।\-]+(?=\s|$)/g, ' ') // punctuation-only fragments
     .replace(/\s+/g, ' ')
     .trim()
-    .replace(/^[\s.,;:!?।\-]+/, '');
+    .replace(/^[\s.,;:!?।\-]+/, '')
+    .replace(/[\s,;:\-]+$/, ''); // strip dangling trailing commas/colons/dashes
 
   return /[\p{L}\p{N}]/u.test(t) ? t : '';
 };
-
 // 24 kHz mono 16-bit WAV of silence (used only if there is truly nothing to say, so callers never get null audio)
 const silentWavBase64 = (ms = 120) => {
   const samples = Math.round((24000 * ms) / 1000);

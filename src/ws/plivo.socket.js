@@ -227,19 +227,26 @@ const CHUNK_BYTES_160MS = 320 * 2 * 4;
 // SENTENCE_MIN_CHARS ("ठीक है.", "namaste!") are merged with the next sentence: one natural TTS clip instead
 // of a choppy clip per fragment.
 const SENTENCE_RE = new RegExp(
-  `^([\\s\\S]{${SENTENCE_MIN_CHARS},}?(?:[!?।॥]|(?<!\\.)(?<!\\b(?:Rs|No|Mr|Mrs|Ms|Dr|Sq|St|approx|etc|vs))\\.(?!\\.))+["')\\]]?)\\s+`
+  `^([\\s\\S]{${SENTENCE_MIN_CHARS},}?(?:[!?।॥]|(?<!\\.)(?<!\\b(?:Rs|No|Mr|Mrs|Ms|Dr|Sq|Ft|St|Pvt|Ltd|Sec|approx|etc|vs))\\.(?!\\.))+["')\\]]?)\\s+`,
+  'i'
 );
 const takeSentence = (text) => {
   const m = text.match(SENTENCE_RE);
   if (m) return { sentence: m[1].trim(), rest: text.slice(m[0].length) };
 
-  // very long run-on text: split at a comma/space so TTS can start early
-  if (text.length >= 90) {
-    const cut = Math.max(text.lastIndexOf(', ', 90), text.lastIndexOf(' ', 90));
-    if (cut > 30) return { sentence: text.slice(0, cut + 1).trim(), rest: text.slice(cut + 1) };
+  // Only force-split very long run-on text (220+ chars without punctuation) so normal sentences stay uninterrupted
+  if (text.length >= 220) {
+    const cut = Math.max(text.lastIndexOf(', ', 220), text.lastIndexOf(' ', 220));
+    if (cut > 60) {
+      return {
+        sentence: text.slice(0, cut).trim(), // omit trailing comma so TTS never receives a dangling ","
+        rest: text.slice(cut + 1).replace(/^[\s,]+/, ''),
+      };
+    }
   }
   return null;
 };
+
 const ASKS_QUESTION = /[?？]["')\]]?$/;
 
 export const initPlivoSocket = (wss) => {
