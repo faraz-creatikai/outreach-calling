@@ -70,14 +70,13 @@ export const buildSttPrompt = ({ language, tenantName, recipientName } = {}) => 
   const who = clean(recipientName);
 
   parts.push(
-    `Outbound phone call${tenant ? ` for ${tenant}` : ''} between an automated calling agent and ${
-      who ? `a customer named ${who}` : 'a customer'
+    `Outbound phone call${tenant ? ` for ${tenant}` : ''} between an automated calling agent and ${who ? `a customer named ${who}` : 'a customer'
     }.`
   );
   parts.push(
     language === 'en'
       ? 'Conversation in English.'
-      : 'Multilingual conversation in English and Hindi.' // doc-recommended phrasing for code-switching
+      : 'Multilingual conversation in English and Hindi. Frequent short phone responses include ji, haan, achha, theek hai, sahi hai, bilkul, nahi, ruko, boliye, bataiye.'
   );
 
   const extra = clean(envStr('ASSEMBLYAI_PROMPT_EXTRA'), 600);
@@ -88,12 +87,19 @@ export const buildSttPrompt = ({ language, tenantName, recipientName } = {}) => 
 
 // Optional explicit vocabulary (docs: start with NONE; add only words the model
 // consistently gets wrong. Max 100 terms, each <= 50 chars, exact spelling).
-const getKeyterms = () =>
-  envStr('ASSEMBLYAI_KEYTERMS')
+const DEFAULT_KEYTERMS = [
+  'ji', 'ji haan', 'haan', 'achha', 'accha', 'theek hai', 'sahi hai', 'bilkul',
+  'zaroor', 'boliye', 'bataiye', 'samjha', 'nahi', 'nahin', 'ruko', 'baad mein',
+  'busy hoon', 'interested nahi', 'galat', 'rehne do',
+];
+
+const getKeyterms = () => {
+  const fromEnv = envStr('ASSEMBLYAI_KEYTERMS')
     .split(',')
     .map((t) => t.trim())
-    .filter((t) => t && t.length <= 50)
-    .slice(0, 100);
+    .filter((t) => t && t.length <= 50);
+  return [...new Set([...DEFAULT_KEYTERMS, ...fromEnv])].slice(0, 100);
+};
 
 // ---------------------------------------------------------------------------
 // Cost (AssemblyAI bills STREAMING on total WebSocket SESSION DURATION)

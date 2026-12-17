@@ -44,7 +44,14 @@ const buildLanguageRules = (lang) => `
 
 [LANGUAGE]
 - The agent instructions above fully decide the language: which language to speak, when to switch, and how to mix languages (for example: follow the caller's language, speak only Hindi, or natural Hindi + English mixed like many Indians speak). Follow them exactly, whatever they say.
-- ONLY if the instructions say nothing about language: default to ${lang === 'en' ? 'English' : 'Hinglish (Hindi + English mixed)'} and follow the language the caller speaks.`;
+- ONLY if the instructions say nothing about language: default to ${lang === 'en' ? 'English' : 'Hinglish (Hindi + English mixed)'} and follow the language the caller speaks.
+
+- Short Indian phone cues:
+  * Agreement / listening ("ji", "ji haan", "haan", "achha", "theek hai", "sahi hai", "bilkul", "hmm", "ok", "boliye", "bataiye", "samjha"): the caller agrees or is listening—acknowledge smoothly and move to the next step of your script.
+  * Hesitation / thinking ("achha...", "dekhte hain", "soch ke batata hoon", "puch ke bataunga", "shayad", "baad mein"): the caller is unsure or needs time—handle politely without pushing too hard.
+  * Disagreement / refusal / stop ("nahi", "na", "nahi chahiye", "interest nahi", "rehne do", "mat karo", "galat", "busy hoon", "ruko", "baad mein call karna", "no", "not interested"): respect it immediately—either ask for a callback time or wrap up politely.
+
+`;
 
 const ACCURACY_RULES = `
 
@@ -109,11 +116,24 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Short acknowledgements ("haan", "hmm", "ok", "ji"...) must NOT make the AI stop talking.
 // The AI is only interrupted when the caller says at least BARGE_IN_MIN_WORDS real words with clear confidence.
 const BACKCHANNEL = new Set([
-  'haan', 'han', 'ha', 'haa', 'hmm', 'hm', 'hmmm', 'mm', 'mhm', 'ok', 'okay', 'accha', 'acha', 'achha',
-  'theek', 'thik', 'ji', 'jee', 'yes', 'yeah', 'yep', 'right', 'sure', 'hello', 'oh', 'uh', 'um', 'ah',
-  'हाँ', 'हां', 'हम्म', 'जी', 'ठीक', 'अच्छा', 'ओके', 'हैलो', 'हेलो', 'हूँ', 'हम', 'ओह', 'अच्छा',
-  // greetings: a caller saying "namaste" while the AI is talking is a pleasantry, not a new turn
-  'namaste', 'namaskar', 'namashkar', 'hi', 'hii', 'hey', 'hlo', 'नमस्ते', 'नमस्कार', 'हाय', 'हेल्लो',
+  // Agreement / yes / acknowledgement (Romanized Hinglish)
+  'ji', 'jee', 'g', 'haan', 'han', 'ha', 'haa', 'haanji', 'hanji', 'haji',
+  'accha', 'acha', 'achha', 'acchha', 'achaa', 'achhaa',
+  'theek', 'thik', 'theekh', 'thk', 'sahi', 'bilkul', 'zaroor', 'jarur', 'pakka', 'done',
+  'samjha', 'samajh', 'samjhi', 'samjhe', 'gaya', 'gayi',
+  'boliye', 'bolo', 'bataiye', 'batao', 'suniye', 'sun', 'continue', 'go', 'ahead',
+  'hmm', 'hm', 'hmmm', 'mm', 'mhm', 'uh', 'um', 'ah', 'oh', 'ohh', 'oho', 'arey', 'arre',
+  // Agreement / acknowledgement (English)
+  'ok', 'okay', 'k', 'kk', 'yes', 'yeah', 'yep', 'yup', 'ya', 'yah', 'right', 'sure',
+  'fine', 'good', 'great', 'nice', 'cool', 'alright', 'true', 'correct', 'understood', 'noted',
+  // Agreement / acknowledgement (Devanagari)
+  'जी', 'हाँ', 'हां', 'हा', 'हांजी', 'हाँजी', 'हम्म', 'हम', 'हूँ', 'हुँ',
+  'अच्छा', 'अछा', 'ठीक', 'सही', 'बिल्कुल', 'ज़रूर', 'जरूर', 'पक्का',
+  'समझा', 'समझ', 'समझी', 'समझे', 'बोलिए', 'बोलो', 'बताइए', 'बताओ', 'सुनिए',
+  'ओके', 'ओह', 'यस',
+  // Pleasantries / greetings while AI is speaking
+  'namaste', 'namaskar', 'namashkar', 'hello', 'hi', 'hii', 'hey', 'hlo', 'sir', 'madam', 'maam',
+  'नमस्ते', 'नमस्कार', 'हैलो', 'हेलो', 'हेल्लो', 'हाय', 'सर', 'मैडम',
 ]);
 const BARGE_IN_MIN_WORDS = Math.max(1, Number(process.env.BARGE_IN_MIN_WORDS) || 2);
 const BARGE_IN_MIN_CONF = 0.55; // blocks low-confidence noise, allows normal 8 kHz Hinglish speech
@@ -754,7 +774,7 @@ export const initPlivoSocket = (wss) => {
           console.log(`[Plivo][${callId}] voicemail / automated message detected: "${text}"`);
           session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
           triggerBargeIn();
-          doEndCall('Voicemail / automated message detected').catch(() => {});
+          doEndCall('Voicemail / automated message detected').catch(() => { });
           return;
         }
 
