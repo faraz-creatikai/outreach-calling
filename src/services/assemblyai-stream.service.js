@@ -190,8 +190,8 @@ export class AssemblyAIStreamingSession extends EventEmitter {
       const vf = envStr('ASSEMBLYAI_VOICE_FOCUS', 'near-field');
       if (vf && vf !== 'off') {
         p.set('voice_focus', vf);
-        const vft = envNum('ASSEMBLYAI_VOICE_FOCUS_THRESHOLD');
-        if (vft !== null) p.set('voice_focus_threshold', String(vft));
+        const vft = envNum('ASSEMBLYAI_VOICE_FOCUS_THRESHOLD') ?? 0.45;
+        p.set('voice_focus_threshold', String(vft));
       }
 
       // Optional overrides. Left unset => the mode preset's documented defaults apply.

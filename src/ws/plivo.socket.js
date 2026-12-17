@@ -156,7 +156,7 @@ const createQuietGain = () => {
     floorDb = db < floorDb ? db : floorDb + (db - floorDb) * 0.001;
     floorDb = Math.min(-45, Math.max(-70, floorDb));
 
-    const isSpeech = db > -52 && db > floorDb + 12;
+    const isSpeech = db > -58 && db > floorDb + 6;
     if (isSpeech) {
       const want = Math.min(GAIN_MAX, Math.max(1, 10 ** ((GAIN_TARGET_DB - db) / 20)));
       gain += (want - gain) * (want < gain ? 0.6 : 0.3); // come down fast, go up smoothly
