@@ -167,12 +167,16 @@ const bakbakAdapter = {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(payload),
+      // a hung request must not hold one of the limited slots for minutes
+      signal: AbortSignal.timeout(15000),
     });
 
     if (!response.ok) {
       const errText = await response.text();
       console.error('[Bakbak TTS Error]:', response.status, errText, 'Payload:', JSON.stringify(payload));
-      throw new ApiError(502, 'Failed to synthesize voice audio via Bakbak');
+      const error = new ApiError(502, 'Failed to synthesize voice audio via Bakbak');
+      error.upstreamStatus = response.status;
+      throw error;
     }
 
     const contentType = (response.headers.get('content-type') || 'audio/wav').split(';')[0].trim();
@@ -190,7 +194,7 @@ const bakbakAdapter = {
         (typeof data.data === 'string' ? data.data : null);
 
       if (!audioBase64 && (data.audio_url || data.url)) {
-        const audioRes = await fetch(data.audio_url || data.url);
+        const audioRes = await fetch(data.audio_url || data.url, { signal: AbortSignal.timeout(15000) });
         const buf = await audioRes.arrayBuffer();
         audioBase64 = Buffer.from(buf).toString('base64');
       }
@@ -247,6 +251,40 @@ export const resolveValidVoiceId = async (requestedId) => {
   return fallback.id;
 };
 
+// The voice provider limits how many requests can run at once (Bakbak: 10 for the whole account).
+// Extra sentences wait for a free slot, and a 429 is retried instead of dropping the sentence.
+const MAX_CONCURRENT = Math.max(1, Number(process.env.TTS_MAX_CONCURRENT) || 8);
+const MAX_RETRIES = 4;
+let active = 0;
+const waiting = [];
+
+const acquire = () => {
+  if (active < MAX_CONCURRENT) {
+    active += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => waiting.push(resolve));
+};
+const release = () => {
+  const next = waiting.shift();
+  if (next) next(); // hand the slot straight to the next request
+  else active -= 1;
+};
+
+const synthesizeWithLimit = async (params) => {
+  for (let attempt = 0; ; attempt += 1) {
+    await acquire();
+    try {
+      return await getProvider().synthesize(params);
+    } catch (err) {
+      if (err.upstreamStatus !== 429 || attempt >= MAX_RETRIES) throw err;
+    } finally {
+      release();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+  }
+};
+
 export const synthesizeSpeech = async (params) => {
   const text = toSpeakable(params.text);
   if (process.env.TTS_DEBUG === 'true') console.log('[TTS] in:', JSON.stringify(params.text), '-> out:', JSON.stringify(text));
@@ -254,5 +292,5 @@ export const synthesizeSpeech = async (params) => {
     console.warn('[TTS] nothing speakable, skipped:', JSON.stringify(params.text));
     return { audioBase64: silentWavBase64(), mimeType: 'audio/wav', charsUsed: 0, costInr: 0 };
   }
-  return getProvider().synthesize({ ...params, text });
+  return synthesizeWithLimit({ ...params, text });
 };
