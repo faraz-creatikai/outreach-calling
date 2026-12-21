@@ -1,10 +1,6 @@
 import { URL } from 'url';
 import prisma from '../config/prisma.js';
-import {
-  AssemblyAIStreamingSession,
-  buildSttPrompt,
-  estimateSttCostInr,
-} from '../services/assemblyai-stream.service.js';
+import { createStreamingStt } from '../services/stt-stream.service.js';
 import { hangupPlivoCall, transferPlivoCall } from '../services/plivo.service.js';
 import { pendingTransfers } from '../services/transferState.js';
 import { generateReplyStream } from '../services/llm.service.js';
@@ -138,6 +134,9 @@ const BACKCHANNEL = new Set([
 const BARGE_IN_MIN_WORDS = Math.max(1, Number(process.env.BARGE_IN_MIN_WORDS) || 2);
 const BARGE_IN_MIN_CONF = 0.55; // blocks low-confidence noise, allows normal 8 kHz Hinglish speech
 const BARGE_IN_SINGLE_WORD_CONF = 0.78; // allows a crisp 1-word final like "Ruko" / "Nahi" without tripping on noise
+
+// Used only for STT without confidence scores (Sarvam): one of these words alone stops the AI
+const STOP_WORDS = new Set(['ruko', 'rukiye', 'ruk', 'stop', 'wait', 'nahi', 'nahin', 'no', 'bas', 'रुको', 'रुकिए', 'रुकिये', 'रुक', 'नहीं', 'बस', 'स्टॉप', 'वेट', 'नो']);
 
 // Loudness of one 16-bit PCM frame in dBFS (0 = full scale, about -90 = digital silence). Diagnostics only: the audio
 // itself is never modified.
@@ -319,7 +318,7 @@ export const initPlivoSocket = (wss) => {
         lastCallerActivityAt: 0, // last time the caller was heard talking (speech start / partial / final)
         lastCallerNorm: '', // previous caller transcript (normalised), to spot an STT that is stuck on one word
 
-        stt: null, // AssemblyAI streaming session (one per call)
+        stt: null, // streaming STT session, AssemblyAI or Sarvam (one per call)
         finishing: false, // a hang-up / transfer is in progress: ignore new caller turns
         endReason: null,
         timers: [],
@@ -709,28 +708,27 @@ export const initPlivoSocket = (wss) => {
         }
       };
 
-      // ----- AssemblyAI streaming STT -----
+      // ----- streaming STT (provider chosen by STT_STREAM_PROVIDER) -----
       // Hinglish => no language steering (native Hindi/English code-switching; the docs warn that listing
       // several codes can make speech come out in the wrong language). English agents => ['en'].
       // The agent language is only the starting language, so STT must NOT be locked to it (otherwise a caller who
       // switches to Hindi is transcribed as English and the script's language switch never triggers).
       // Set STT_LOCK_LANGUAGE=true to restore the old lock for English agents.
       const lockEnglish = process.env.STT_LOCK_LANGUAGE === 'true' && callLog.agent?.language === 'en';
-      const stt = new AssemblyAIStreamingSession({
+      const { stt, estimateCostInr, provider } = createStreamingStt({
         callId,
-        languageCodes: lockEnglish ? ['en'] : null,
-        prompt: buildSttPrompt({
-          language: lockEnglish ? 'en' : 'hinglish',
-          tenantName: callLog.tenant?.name,
-          recipientName: callLog.recipientName,
-        }),
-        agentContext: greeting, // the caller's first words are a reply to the greeting
+        agentLanguage: callLog.agent?.language,
+        lockEnglish,
+        tenantName: callLog.tenant?.name,
+        recipientName: callLog.recipientName,
+        greeting,
       });
+      console.log(`[Plivo][${callId}] STT provider: ${provider}`);
+      const hasConfidence = stt.hasConfidence !== false;
       session.stt = stt;
 
-      // Caller started talking. AssemblyAI only emits this once the model has produced real words
-      // (noise alone does not trigger it), which the docs call a reliable barge-in signal.
-      // It no longer stops the AI by itself: a lone "haan"/"hmm" should not kill the AI mid-sentence.
+      // Caller started talking (AssemblyAI: real words recognised; Sarvam: voice activity detected).
+      // It does not stop the AI by itself: a lone "haan"/"hmm" should not kill the AI mid-sentence.
       // Barge-in now happens once the caller has said real words with sufficient confidence (see below).
       let bargeLatched = false; // one barge-in per caller utterance
       stt.on('speech_started', () => {
@@ -746,9 +744,10 @@ export const initPlivoSocket = (wss) => {
         const conf = turnInfo.avgConfidence;
         // Stop immediately on 2+ real words with decent confidence,
         // or 3+ real words even if partial confidence is still settling/null
-        const clearPartial =
-          (words.length >= BARGE_IN_MIN_WORDS && conf != null && conf >= BARGE_IN_MIN_CONF) ||
-          (words.length >= BARGE_IN_MIN_WORDS + 1 && (conf == null || conf >= 0.45));
+        const clearPartial = hasConfidence
+          ? (words.length >= BARGE_IN_MIN_WORDS && conf != null && conf >= BARGE_IN_MIN_CONF) ||
+            (words.length >= BARGE_IN_MIN_WORDS + 1 && (conf == null || conf >= 0.45))
+          : words.length >= BARGE_IN_MIN_WORDS || words.some((w) => STOP_WORDS.has(w));
 
         if (clearPartial) {
           bargeLatched = true;
@@ -785,8 +784,9 @@ export const initPlivoSocket = (wss) => {
           const words = realWords(text);
           const conf = turnInfo.avgConfidence;
           const isMultiWord = words.length >= BARGE_IN_MIN_WORDS && (conf == null || conf >= 0.5);
-          const isClearSingleWord =
-            words.length === 1 && words[0].length >= 3 && conf != null && conf >= BARGE_IN_SINGLE_WORD_CONF;
+          const isClearSingleWord = hasConfidence
+            ? words.length === 1 && words[0].length >= 3 && conf != null && conf >= BARGE_IN_SINGLE_WORD_CONF
+            : words.length === 1 && (words[0].length >= 3 || STOP_WORDS.has(words[0]));
 
           if (!isMultiWord && !isClearSingleWord) {
             session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
@@ -824,7 +824,7 @@ export const initPlivoSocket = (wss) => {
         // that last (formatted) transcript is delivered during Terminate. Also stops STT billing.
         const summary = await stt.terminate().catch(() => null);
         const sttSeconds = summary?.sessionSeconds ?? Math.round((Date.now() - s.startedAt) / 1000);
-        s.cost.stt = estimateSttCostInr(sttSeconds);
+        s.cost.stt = estimateCostInr(sttSeconds);
         s.totalCostInr += s.cost.stt;
 
         const durationSec = Math.max(1, Math.round((Date.now() - s.startedAt) / 1000));
@@ -871,7 +871,7 @@ export const initPlivoSocket = (wss) => {
               loggedFirstFrame = true;
               console.log(`[Plivo][${callId}] first media frame: ${pcm.length} bytes (${bytesToMs(pcm.length)}ms)`);
             }
-            // 8 kHz s16le to AssemblyAI. Only quiet speech is lifted (see createQuietGain); loud/normal audio is untouched.
+            // 8 kHz s16le to the STT. Only quiet speech is lifted (see createQuietGain); loud/normal audio is untouched.
             stt.sendAudio(quietGain(pcm));
             // level meter (read-only): frames quieter than -55 dBFS are line silence and are not counted
             const db = frameDbfs(pcm);

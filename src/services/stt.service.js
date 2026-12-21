@@ -136,11 +136,11 @@ const groqSttAdapter = {
 };
 
 // ============================================================================
-// PROVIDER 2: SARVAM SAARIKA (built for Indian languages + telephony/Hinglish)
+// PROVIDER 2: SARVAM SAARAS V4 (built for Indian languages + telephony/Hinglish)
 // Enable with STT_PROVIDER=sarvam in .env
 // ============================================================================
 const SARVAM_STT_URL = 'https://api.sarvam.ai/speech-to-text';
-const SARVAM_STT_MODEL = process.env.SARVAM_STT_MODEL || 'saarika:v2.5';
+const SARVAM_STT_MODEL = process.env.SARVAM_STT_MODEL || 'saaras:v4';
 
 const sarvamSttAdapter = {
   async transcribe({ audioBuffer, filename = 'speech.wav', mimeType = 'audio/wav', language = 'hi' }) {
@@ -151,6 +151,7 @@ const sarvamSttAdapter = {
     const formData = new FormData();
     formData.append('file', new Blob([audioBuffer], { type: mimeType }), filename);
     formData.append('model', SARVAM_STT_MODEL);
+    if (SARVAM_STT_MODEL.startsWith('saaras')) formData.append('mode', process.env.SARVAM_STT_MODE || 'codemix');
     formData.append('language_code', language === 'en' ? 'en-IN' : 'hi-IN');
 
     const response = await fetch(SARVAM_STT_URL, {
