@@ -10,7 +10,9 @@ export const createStreamingStt = ({ callId, agentLanguage, lockEnglish, tenantN
     const languageCode = lockEnglish
       ? 'en-IN'
       : process.env.SARVAM_STT_LANGUAGE || (agentLanguage === 'en' ? 'auto' : 'hi-IN');
-    const keyterms = [recipientName, ...String(process.env.SARVAM_STT_KEYTERMS || '').split(',')];
+    // Do not boost recipientName: keyterms bias recognition, so a label such as "Test Phone Recipient"
+    // can make unclear audio come out as "test".
+    const keyterms = String(process.env.SARVAM_STT_KEYTERMS || '').split(',');
     return {
       provider,
       stt: new SarvamStreamingSession({ callId, languageCode, keyterms }),
