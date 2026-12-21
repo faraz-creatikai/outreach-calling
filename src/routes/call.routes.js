@@ -56,10 +56,14 @@ router.post('/start', async (req, res, next) => {
     let wsUrl = null;
 
     if (mode === 'AI') {
+      // Timing logs for bulk calls: shows when each dial request was sent to Plivo and accepted
+      const dialStart = Date.now();
+      console.log(`[Dial][${callLog.id}] ${new Date().toISOString()} sending to Plivo | batch=${batchId || '-'} | to=...${callLog.recipientPhone.slice(-4)}`);
       const plivoCall = await placePlivoOutboundCall({
         callId: callLog.id,
         toPhone: callLog.recipientPhone,
       });
+      console.log(`[Dial][${callLog.id}] ${new Date().toISOString()} Plivo accepted in ${Date.now() - dialStart}ms`);
       if (plivoCall.requestUuid) {
         await prisma.outreachCallLog.update({
           where: { id: callLog.id },
