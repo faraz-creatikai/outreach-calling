@@ -38,7 +38,9 @@ const endKindOf = (notes) => {
   return 'other';
 };
 
-const isAnswered = (c) => c.status === 'COMPLETED' && (c.durationSec || 0) > 0;
+// Voicemail / recorded messages connect (and cost money) but no person was reached
+const isMachine = (c) => /voicemail|automated message/i.test(c.notes || '');
+const isAnswered = (c) => c.status === 'COMPLETED' && (c.durationSec || 0) > 0 && !isMachine(c);
 const bump = (map, key, by = 1, cost = 0) => {
   const cur = map.get(key) || { name: key, count: 0, cost: 0 };
   cur.count += by;
@@ -123,7 +125,7 @@ export const buildCallReport = async (tenantId, q = {}) => {
     s.totalCalls++;
     s.totalCostInr += cost;
     if (answered) { s.answered++; s.talkSeconds += dur; s.billableMinutes += mins; s.longestCallSeconds = Math.max(s.longestCallSeconds, dur); }
-    else if (c.status === 'NO_ANSWER' || c.status === 'FAILED') s.notAnswered++;
+    else if (c.status === 'NO_ANSWER' || c.status === 'FAILED' || isMachine(c)) s.notAnswered++;
     else if (c.status === 'IN_PROGRESS' || c.status === 'QUEUED') s.inProgress++;
 
     for (const k of Object.keys(toolTotals)) toolTotals[k] += tools[k];
@@ -133,8 +135,14 @@ export const buildCallReport = async (tenantId, q = {}) => {
       day.calls++;
       day.cost += cost;
       if (answered) { day.answered++; day.talkSeconds += dur; day.billableMinutes += mins; }
-      else if (c.status === 'NO_ANSWER' || c.status === 'FAILED') day.notAnswered++;
+      else if (c.status === 'NO_ANSWER' || c.status === 'FAILED' || isMachine(c)) day.notAnswered++;
       for (const k of Object.keys(tools)) day.byTool[k] += tools[k];
+    }
+    // voicemail is not "answered", but its connected minutes are still billable
+    if (isMachine(c)) {
+      const machineMins = Math.ceil(dur / 60);
+      s.billableMinutes += machineMins;
+      if (day) day.billableMinutes += machineMins;
     }
     const hr = hours[istHour(c.createdAt)];
     hr.attempts++;

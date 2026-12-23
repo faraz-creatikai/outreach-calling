@@ -56,10 +56,22 @@ router.post('/start', async (req, res, next) => {
     let wsUrl = null;
 
     if (mode === 'AI') {
-      const plivoCall = await placePlivoOutboundCall({
-        callId: callLog.id,
-        toPhone: callLog.recipientPhone,
-      });
+      let plivoCall;
+      try {
+        plivoCall = await placePlivoOutboundCall({
+          callId: callLog.id,
+          toPhone: callLog.recipientPhone,
+        });
+      } catch (err) {
+        // Dialling failed: record it now, so this call is never shown as completed
+        await prisma.outreachCallLog
+          .update({
+            where: { id: callLog.id },
+            data: { status: 'FAILED', notes: String(err.message).slice(0, 500) },
+          })
+          .catch((e) => console.error('[Call Start] could not mark call FAILED:', e.message));
+        throw err;
+      }
       if (plivoCall.requestUuid) {
         await prisma.outreachCallLog.update({
           where: { id: callLog.id },
@@ -87,16 +99,20 @@ router.get('/', async (req, res, next) => {
   try {
     const { initiatedByAdminId, externalCustomerId, batchId, status, limit = 50 } = req.query;
 
-    // Auto-close orphaned IN_PROGRESS / QUEUED calls older than 10 minutes
-    const tenMinsAgo = new Date(Date.now() - 10 * 60 * 1000);
-    await prisma.outreachCallLog.updateMany({
-      where: {
-        tenantId: req.tenant.id,
-        status: { in: ['IN_PROGRESS', 'QUEUED'] },
-        updatedAt: { lt: tenMinsAgo },
-      },
-      data: { status: 'COMPLETED' },
-    });
+    // Auto-close orphaned calls. A live call gets no DB update while people talk,
+    // so IN_PROGRESS needs a longer limit (assumes no call lasts over an hour).
+    const closeStale = (from, minutes, to) =>
+      prisma.outreachCallLog.updateMany({
+        where: {
+          tenantId: req.tenant.id,
+          status: from,
+          updatedAt: { lt: new Date(Date.now() - minutes * 60 * 1000) },
+        },
+        data: { status: to },
+      });
+
+    await closeStale('QUEUED', 10, 'FAILED'); // never connected
+    await closeStale('IN_PROGRESS', 70, 'COMPLETED');
 
     const logs = await prisma.outreachCallLog.findMany({
       where: {
