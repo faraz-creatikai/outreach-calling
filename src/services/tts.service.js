@@ -71,22 +71,22 @@ const ACTIVE_TTS_PROVIDER = (process.env.TTS_PROVIDER || 'bakbak').toLowerCase()
 // PROVIDER 1: BAKBAK (hub.getraya.app)
 // ============================================================================
 const BAKBAK_BASE_URL = process.env.BAKBAK_BASE_URL || 'https://hub.getraya.app/v1';
-let bakbakVoicesCache = null;
-let bakbakCacheTime = 0;
+const voicesCache = new Map(); // one voice list per API key
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
 const bakbakAdapter = {
-  async fetchVoices() {
-    if (!process.env.BAKBAK_API_KEY) {
+  async fetchVoices(apiKey = process.env.BAKBAK_API_KEY) {
+    if (!apiKey) {
       throw new ApiError(500, 'Bakbak API key is not configured');
     }
 
-    if (bakbakVoicesCache && Date.now() - bakbakCacheTime < CACHE_TTL_MS) {
-      return bakbakVoicesCache;
+    const cached = voicesCache.get(apiKey);
+    if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+      return cached.list;
     }
 
     const response = await fetch(`${BAKBAK_BASE_URL}/voices`, {
-      headers: { 'X-API-Key': process.env.BAKBAK_API_KEY },
+      headers: { 'X-API-Key': apiKey },
     });
 
     if (!response.ok) {
@@ -104,8 +104,7 @@ const bakbakAdapter = {
       model: v.model,
     }));
 
-    bakbakVoicesCache = list;
-    bakbakCacheTime = Date.now();
+    voicesCache.set(apiKey, { list, at: Date.now() });
     return list;
   },
 
@@ -117,12 +116,12 @@ const bakbakAdapter = {
     );
   },
 
-  async synthesize({ text, voiceId, language, languageHint, model, speed = Number(process.env.BAKBAK_SPEED) || 1.05 }) {
-    if (!process.env.BAKBAK_API_KEY) {
+  async synthesize({ text, voiceId, language, languageHint, model, apiKey = process.env.BAKBAK_API_KEY, speed = Number(process.env.BAKBAK_SPEED) || 1.05 }) {
+    if (!apiKey) {
       throw new ApiError(500, 'Bakbak API key is not configured');
     }
 
-    const voices = await this.fetchVoices();
+    const voices = await this.fetchVoices(apiKey);
     const selectedVoice =
       (voiceId && voices.find((v) => v.id === voiceId)) || this.pickDefaultVoice(voices);
 
@@ -164,7 +163,7 @@ const bakbakAdapter = {
     const response = await fetch(`${BAKBAK_BASE_URL}/text-to-speech`, {
       method: 'POST',
       headers: {
-        'X-API-Key': process.env.BAKBAK_API_KEY,
+        'X-API-Key': apiKey,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(payload),
@@ -235,13 +234,13 @@ const getProvider = () => {
 // ============================================================================
 // PUBLIC INTERFACE (Used by agent.controller.js, call.socket.js, etc.)
 // ============================================================================
-export const listVoices = async () => {
-  return getProvider().fetchVoices();
+export const listVoices = async (apiKey) => {
+  return getProvider().fetchVoices(apiKey);
 };
 
-export const resolveValidVoiceId = async (requestedId) => {
+export const resolveValidVoiceId = async (requestedId, apiKey) => {
   const provider = getProvider();
-  const voices = await provider.fetchVoices();
+  const voices = await provider.fetchVoices(apiKey);
   if (requestedId && voices.some((v) => v.id === requestedId)) {
     return requestedId;
   }

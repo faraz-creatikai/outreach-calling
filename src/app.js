@@ -7,6 +7,7 @@ import tenantRoutes from './routes/tenant.routes.js';
 import authRoutes from './routes/auth.routes.js';
 import incomingForwardRoutes from './routes/incoming.routes.js';
 import usageRoutes from './routes/usage.routes.js';
+import keyRoutes from './routes/keys.routes.js';
 import ApiError from './utils/ApiError.js';
 import { errorHandler } from './middlewares/errorHandler.js';
 
@@ -62,6 +63,7 @@ app.use('/api/tenants', tenantRoutes);
 app.use('/api/agents', agentRoutes);
 app.use('/api/calls', callRoutes);
 app.use('/api/usage', usageRoutes);
+app.use('/api/keys', keyRoutes);
 
 // 404 handler routed through global errorHandler
 app.use((req, _res, next) => {

@@ -4,6 +4,7 @@ import path from 'path';
 import prisma from '../config/prisma.js';
 import { transcribeAudioBuffer } from '../services/stt.service.js';
 import { generateReply } from '../services/llm.service.js';
+import { keysFrom } from '../services/tenantKeys.service.js';
 import { synthesizeSpeech } from '../services/tts.service.js';
 import { emptyUnits, addLlmUnits } from '../config/pricing.js';
 
@@ -47,7 +48,7 @@ export const initCallSocket = (wss) => {
 
       const callLog = await prisma.outreachCallLog.findUnique({
         where: { id: callId },
-        include: { agent: true, tenant: true },
+        include: { agent: true, tenant: { include: { providerKey: true } } },
       });
 
       if (!callLog) {
@@ -66,7 +67,9 @@ export const initCallSocket = (wss) => {
         callLog.agent?.greetingMessage ||
         'Namaste! Main AI assistant bol rahi hoon, kaise madad kar sakti hoon aapki?';
 
+      const keys = keysFrom(callLog.tenant?.providerKey);
       const session = {
+        keys,
         callId,
         startedAt: Date.now(),
         baseOrigin,
@@ -105,6 +108,7 @@ export const initCallSocket = (wss) => {
         if (s.transcript.length > 1) {
           try {
             const sumRes = await generateReply({
+              apiKey: s.keys.sarvam,
               messages: [
                 {
                   role: 'system',
@@ -160,6 +164,7 @@ export const initCallSocket = (wss) => {
         ws.send(JSON.stringify({ event: 'assistant_text', text }));
 
         const tts = await synthesizeSpeech({
+          apiKey: session.keys.bakbak,
           text,
           voiceId: session.voiceId,
           language: session.sttLanguage,
@@ -190,6 +195,7 @@ export const initCallSocket = (wss) => {
           session.transcript.push({ role: 'user', text: userText, ts: new Date().toISOString() });
 
           const llm = await generateReply({
+            apiKey: session.keys.sarvam,
             messages: session.messages,
             model: session.llmModel,
           });
@@ -214,6 +220,7 @@ export const initCallSocket = (wss) => {
           if (msg.event === 'user_audio' && msg.data) {
             const audioBuffer = Buffer.from(msg.data, 'base64');
             const stt = await transcribeAudioBuffer({
+              apiKey: session.keys.sarvam,
               audioBuffer,
               filename: msg.filename || 'speech.webm',
               mimeType: msg.mimeType || 'audio/webm',

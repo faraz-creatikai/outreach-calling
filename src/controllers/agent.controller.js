@@ -1,5 +1,6 @@
 import prisma from '../config/prisma.js';
 import ApiError from '../utils/ApiError.js';
+import { getTenantKeys } from '../services/tenantKeys.service.js';
 import { listVoices, resolveValidVoiceId } from '../services/tts.service.js';
 
 // ---- optional call-control fields (blank / null = off) ----
@@ -38,9 +39,9 @@ const resolveCallControl = (body, existing = {}) => {
   return out;
 };
 
-export const listAgentVoices = async (_req, res, next) => {
+export const listAgentVoices = async (req, res, next) => {
   try {
-    const voices = await listVoices();
+    const voices = await listVoices((await getTenantKeys(req.tenant.id)).bakbak);
     res.json({ success: true, data: voices });
   } catch (err) {
     next(err);
@@ -64,7 +65,7 @@ export const createAgent = async (req, res, next) => {
       throw new ApiError(400, 'createdByAdminId, name, and systemPrompt are required');
     }
 
-    const validVoiceId = await resolveValidVoiceId(ttsVoiceId);
+    const validVoiceId = await resolveValidVoiceId(ttsVoiceId, (await getTenantKeys(req.tenant.id)).bakbak);
     const callControl = resolveCallControl(req.body);
 
     const agent = await prisma.outreachVoiceAgent.create({
@@ -120,7 +121,7 @@ export const updateAgent = async (req, res, next) => {
       req.body;
 
     const validVoiceId =
-      ttsVoiceId !== undefined ? await resolveValidVoiceId(ttsVoiceId) : undefined;
+      ttsVoiceId !== undefined ? await resolveValidVoiceId(ttsVoiceId, (await getTenantKeys(req.tenant.id)).bakbak) : undefined;
     const callControl = resolveCallControl(req.body, existing);
 
     const agent = await prisma.outreachVoiceAgent.update({

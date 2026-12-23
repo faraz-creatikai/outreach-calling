@@ -2,7 +2,7 @@ import { AssemblyAIStreamingSession, buildSttPrompt, estimateSttCostInr } from '
 import { SarvamStreamingSession, estimateSarvamSttCostInr } from './sarvam-stream.service.js';
 
 // Picks the live-call STT. STT_STREAM_PROVIDER=assemblyai (default) | sarvam
-export const createStreamingStt = ({ callId, agentLanguage, lockEnglish, tenantName, recipientName, greeting }) => {
+export const createStreamingStt = ({ callId, agentLanguage, lockEnglish, tenantName, recipientName, greeting, apiKey }) => {
   const provider = String(process.env.STT_STREAM_PROVIDER || 'assemblyai').trim().toLowerCase();
 
   if (provider === 'sarvam') {
@@ -15,7 +15,7 @@ export const createStreamingStt = ({ callId, agentLanguage, lockEnglish, tenantN
     const keyterms = String(process.env.SARVAM_STT_KEYTERMS || '').split(',');
     return {
       provider,
-      stt: new SarvamStreamingSession({ callId, languageCode, keyterms }),
+      stt: new SarvamStreamingSession({ callId, languageCode, keyterms, apiKey }),
       estimateCostInr: estimateSarvamSttCostInr,
     };
   }

@@ -26,12 +26,13 @@ const sarvamUsage = (inputTokens, outputTokens, cachedTokens, usageEstimated) =>
 };
 
 export const generateSarvamReply = async ({
+  apiKey = process.env.SARVAM_API_KEY,
   messages,
   model = 'sarvam-105b-conversations',
   temperature = 0.5,
   maxTokens = 90,
 }) => {
-  if (!process.env.SARVAM_API_KEY) {
+  if (!apiKey) {
     throw new ApiError(500, 'Sarvam API key is not configured');
   }
 
@@ -39,7 +40,7 @@ export const generateSarvamReply = async ({
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${process.env.SARVAM_API_KEY}`,
+      Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify({
       model,
@@ -80,6 +81,7 @@ export const generateSarvamReply = async ({
 let askForUsage = true;
 
 export const generateSarvamReplyStream = async ({
+  apiKey = process.env.SARVAM_API_KEY,
   messages,
   model = 'sarvam-105b-conversations',
   temperature = 0.5,
@@ -87,7 +89,7 @@ export const generateSarvamReplyStream = async ({
   onDelta = () => {},
   shouldAbort = () => false,
 }) => {
-  if (!process.env.SARVAM_API_KEY) {
+  if (!apiKey) {
     throw new ApiError(500, 'Sarvam API key is not configured');
   }
 
@@ -97,7 +99,7 @@ export const generateSarvamReplyStream = async ({
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${process.env.SARVAM_API_KEY}`,
+        Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
         model,
@@ -127,7 +129,7 @@ export const generateSarvamReplyStream = async ({
   if (!response?.ok || !response.body) {
     if (response) console.error('[Sarvam Stream Error]:', response.status, await response.text().catch(() => ''));
     // Fallback: normal request, deliver as a single delta
-    const full = await generateSarvamReply({ messages, model, temperature, maxTokens });
+    const full = await generateSarvamReply({ messages, model, temperature, maxTokens, apiKey });
     if (full.text) onDelta(full.text);
     return { ...full, finishReason: 'stop' };
   }

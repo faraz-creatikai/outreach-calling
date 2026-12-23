@@ -47,6 +47,7 @@ model OutreachTenant {
 
   agents   OutreachVoiceAgent[]
   callLogs OutreachCallLog[]
+  providerKey OutreachTenantKey?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -177,4 +178,13 @@ model OutreachBalanceCheckpoint {
   createdAt  DateTime @default(now())
 
   @@index([provider, createdAt])
+}
+
+// Optional own provider keys per tenant (encrypted). Empty = use the .env key.
+model OutreachTenantKey {
+  tenantId  String         @id
+  tenant    OutreachTenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sarvamKey String?        @db.Text
+  bakbakKey String?        @db.Text
+  updatedAt DateTime       @updatedAt
 }

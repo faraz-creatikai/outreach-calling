@@ -35,8 +35,9 @@ export const estimateSarvamSttCostInr = (audioSeconds) =>
   (Math.max(0, audioSeconds) / 3600) * rates.sttInrPerHour();
 
 export class SarvamStreamingSession extends EventEmitter {
-  constructor({ callId, languageCode = 'hi-IN', keyterms = [] }) {
+  constructor({ callId, languageCode = 'hi-IN', keyterms = [], apiKey = process.env.SARVAM_API_KEY }) {
     super();
+    this.apiKey = apiKey;
     this.callId = callId;
     this.languageCode = languageCode;
     this.keyterms = [...new Set(keyterms.map((t) => String(t || '').trim()).filter((t) => t && t.length <= 64))].slice(0, 50);
@@ -72,7 +73,7 @@ export class SarvamStreamingSession extends EventEmitter {
   }
 
   start() {
-    if (!process.env.SARVAM_API_KEY) {
+    if (!this.apiKey) {
       this._fail('missing SARVAM_API_KEY', true);
       return;
     }
@@ -103,7 +104,7 @@ export class SarvamStreamingSession extends EventEmitter {
     if (this.terminating || this.failedEmitted) return;
 
     const ws = new WebSocket(this._url(), {
-      headers: { 'api-subscription-key': process.env.SARVAM_API_KEY },
+      headers: { 'api-subscription-key': this.apiKey },
       handshakeTimeout: 8000,
     });
     this.ws = ws;

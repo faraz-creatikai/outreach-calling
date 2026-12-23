@@ -143,8 +143,8 @@ const SARVAM_STT_URL = 'https://api.sarvam.ai/speech-to-text';
 const SARVAM_STT_MODEL = process.env.SARVAM_STT_MODEL || 'saaras:v4';
 
 const sarvamSttAdapter = {
-  async transcribe({ audioBuffer, filename = 'speech.wav', mimeType = 'audio/wav', language = 'hi' }) {
-    if (!process.env.SARVAM_API_KEY) {
+  async transcribe({ audioBuffer, filename = 'speech.wav', mimeType = 'audio/wav', language = 'hi', apiKey = process.env.SARVAM_API_KEY }) {
+    if (!apiKey) {
       throw new ApiError(500, 'Sarvam API key is not configured');
     }
 
@@ -156,7 +156,7 @@ const sarvamSttAdapter = {
 
     const response = await fetch(SARVAM_STT_URL, {
       method: 'POST',
-      headers: { 'api-subscription-key': process.env.SARVAM_API_KEY },
+      headers: { 'api-subscription-key': apiKey },
       body: formData,
     });
 

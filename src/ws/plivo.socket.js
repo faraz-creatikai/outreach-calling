@@ -4,6 +4,7 @@ import { createStreamingStt } from '../services/stt-stream.service.js';
 import { hangupPlivoCall, transferPlivoCall } from '../services/plivo.service.js';
 import { pendingTransfers } from '../services/transferState.js';
 import { generateReplyStream } from '../services/llm.service.js';
+import { keysFrom } from '../services/tenantKeys.service.js';
 import { synthesizeSpeech, toSpeakable } from '../services/tts.service.js';
 import { emptyUnits, addLlmUnits } from '../config/pricing.js';
 
@@ -280,7 +281,7 @@ export const initPlivoSocket = (wss) => {
 
       const callLog = await prisma.outreachCallLog.findUnique({
         where: { id: callId },
-        include: { agent: true, tenant: true },
+        include: { agent: true, tenant: { include: { providerKey: true } } },
       });
       if (!callLog) return ws.close();
 
@@ -302,7 +303,9 @@ export const initPlivoSocket = (wss) => {
       const greeting = String(callLog.agent?.greetingMessage || '').trim();
       const FALLBACK_OPENING = 'Namaste! Main AI assistant bol rahi hoon, kya aap se 2 minute baat ho sakti hai?';
 
+      const keys = keysFrom(callLog.tenant?.providerKey);
       const session = {
+        keys,
         callId,
         streamId: null,
         startedAt: Date.now(),
@@ -402,6 +405,7 @@ export const initPlivoSocket = (wss) => {
           count += 1;
           session.pendingSpeech += 1;
           const ttsPromise = synthesizeSpeech({
+            apiKey: session.keys.bakbak,
             text: sentence,
             voiceId: session.voiceId,
             language: session.liveLang,
@@ -474,6 +478,7 @@ export const initPlivoSocket = (wss) => {
         try {
           const [sys] = getContext();
           const opening = await generateReplyStream({
+            apiKey: session.keys.sarvam,
             messages: [
               sys,
               {
@@ -663,6 +668,7 @@ export const initPlivoSocket = (wss) => {
           };
 
           const llm = await generateReplyStream({
+            apiKey: session.keys.sarvam,
             messages: getContext(),
             model: session.llmModel,
             maxTokens: LLM_MAX_TOKENS,
@@ -729,6 +735,7 @@ export const initPlivoSocket = (wss) => {
         tenantName: callLog.tenant?.name,
         recipientName: callLog.recipientName,
         greeting,
+        apiKey: session.keys.sarvam,
       });
       console.log(`[Plivo][${callId}] STT provider: ${provider}`);
       const hasConfidence = stt.hasConfidence !== false;

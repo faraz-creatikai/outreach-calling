@@ -2,6 +2,7 @@ import { Router } from 'express';
 import prisma from '../config/prisma.js';
 import ApiError from '../utils/ApiError.js';
 import { tenantAuth } from '../middlewares/tenantAuth.js';
+import { getTenantKeys } from '../services/tenantKeys.service.js';
 import { buildUsageReport } from '../services/usage.service.js';
 
 const router = Router();
@@ -26,6 +27,8 @@ router.post('/balance', tenantAuth(), async (req, res, next) => {
     if (raw === '' || raw == null || !Number.isFinite(balanceInr) || balanceInr < 0) {
       throw new ApiError(400, 'balanceInr must be a number, 0 or more');
     }
+    // a tenant on its own key must not overwrite the shared balance
+    if ((await getTenantKeys(req.tenant.id))[provider]) throw new ApiError(400, 'You use your own key for this provider');
     const data = await prisma.outreachBalanceCheckpoint.create({ data: { provider, balanceInr } });
     res.status(201).json({ success: true, data });
   } catch (err) {
