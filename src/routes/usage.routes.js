@@ -17,7 +17,7 @@ router.get('/', tenantAuth(), async (req, res, next) => {
 });
 
 // CRM backend (x-api-key): save the balance shown on the Sarvam / Bakbak dashboard after a top-up.
-// The balance is shared by every tenant using this server: let only CRM admins call this.
+// Own key = the tenant's own balance, otherwise the shared one. Let only CRM admins call this.
 router.post('/balance', tenantAuth(), async (req, res, next) => {
   try {
     const provider = String(req.body?.provider || '').toLowerCase();
@@ -27,9 +27,8 @@ router.post('/balance', tenantAuth(), async (req, res, next) => {
     if (raw === '' || raw == null || !Number.isFinite(balanceInr) || balanceInr < 0) {
       throw new ApiError(400, 'balanceInr must be a number, 0 or more');
     }
-    // a tenant on its own key must not overwrite the shared balance
-    if ((await getTenantKeys(req.tenant.id))[provider]) throw new ApiError(400, 'You use your own key for this provider');
-    const data = await prisma.outreachBalanceCheckpoint.create({ data: { provider, balanceInr } });
+    const tenantId = (await getTenantKeys(req.tenant.id))[provider] ? req.tenant.id : '';
+    const data = await prisma.outreachBalanceCheckpoint.create({ data: { tenantId, provider, balanceInr } });
     res.status(201).json({ success: true, data });
   } catch (err) {
     next(err);

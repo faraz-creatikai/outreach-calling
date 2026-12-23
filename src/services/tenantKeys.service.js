@@ -46,5 +46,8 @@ export const saveTenantKeys = async (tenantId, body = {}) => {
     data[column] = v ? encrypt(v) : null;
   }
   await prisma.outreachTenantKey.upsert({ where: { tenantId }, update: data, create: { tenantId, ...data } });
+  // a new or removed key may mean a different account: forget this tenant's old balance
+  const changed = Object.keys(data).map((column) => column.replace('Key', ''));
+  await prisma.outreachBalanceCheckpoint.deleteMany({ where: { tenantId, provider: { in: changed } } });
   return keyStatus(tenantId);
 };

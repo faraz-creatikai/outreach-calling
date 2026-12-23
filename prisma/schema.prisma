@@ -173,11 +173,12 @@ model OutreachIncomingCallLog {
 // Remaining = latest checkpoint - cost metered by this server since then.
 model OutreachBalanceCheckpoint {
   id         String   @id @default(uuid())
+  tenantId   String   @default("") // "" = shared .env account, else the tenant's own account
   provider   String // "sarvam" | "bakbak"
   balanceInr Float
   createdAt  DateTime @default(now())
 
-  @@index([provider, createdAt])
+  @@index([tenantId, provider, createdAt])
 }
 
 // Optional own provider keys per tenant (encrypted). Empty = use the .env key.

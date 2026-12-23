@@ -70,21 +70,19 @@ const fetchPlivoBalance = async () => {
 
 // ---- Sarvam / Bakbak: balance copied from their dashboard minus what this server used since ----
 const meteredBalance = async (provider, tools, tenantId) => {
-  // tenants with their own key do not spend the shared balance
+  // own key: only this tenant's balance and calls. Shared key: every tenant without its own key.
   const owners = await prisma.outreachTenantKey.findMany({ where: { [`${provider}Key`]: { not: null } }, select: { tenantId: true } });
   const ids = owners.map((o) => o.tenantId);
-  if (ids.includes(tenantId)) {
-    return { source: 'unavailable', remaining: null, currency: 'INR', error: 'You use your own key. Check the provider dashboard.' };
-  }
+  const own = ids.includes(tenantId);
   const checkpoint = await prisma.outreachBalanceCheckpoint.findFirst({
-    where: { provider },
+    where: { provider, tenantId: own ? tenantId : '' },
     orderBy: { createdAt: 'desc' },
   });
   if (!checkpoint) {
     return { source: 'unavailable', remaining: null, currency: 'INR', error: 'No balance saved yet' };
   }
   let spent = 0;
-  await forEachCall({ createdAt: { gte: checkpoint.createdAt }, tenantId: { notIn: ids } }, (c) => {
+  await forEachCall({ createdAt: { gte: checkpoint.createdAt }, tenantId: own ? tenantId : { notIn: ids } }, (c) => {
     for (const t of tools) spent += Number(c.costBreakdown?.[t]) || 0;
   });
   return {
