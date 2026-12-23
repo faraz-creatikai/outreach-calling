@@ -5,6 +5,7 @@ import { hangupPlivoCall, transferPlivoCall } from '../services/plivo.service.js
 import { pendingTransfers } from '../services/transferState.js';
 import { generateReplyStream } from '../services/llm.service.js';
 import { synthesizeSpeech, toSpeakable } from '../services/tts.service.js';
+import { emptyUnits, addLlmUnits } from '../config/pricing.js';
 
 const plivoSessions = new Map();
 
@@ -314,6 +315,7 @@ export const initPlivoSocket = (wss) => {
         transcript: [],
         totalCostInr: 0,
         cost: { llm: 0, tts: 0, stt: 0 }, // INR per tool; saved as costBreakdown when the call ends
+        units: emptyUnits(), // tokens / characters / seconds behind that cost
         sttNote: '', // per-turn hint when the last transcript looks unreliable
         lastCallerActivityAt: 0, // last time the caller was heard talking (speech start / partial / final)
         lastCallerNorm: '', // previous caller transcript (normalised), to spot an STT that is stuck on one word
@@ -414,6 +416,7 @@ export const initPlivoSocket = (wss) => {
             if (!tts) return;
             session.totalCostInr += tts.costInr || 0;
             session.cost.tts += tts.costInr || 0;
+            session.units.ttsChars += tts.charsUsed || 0;
             if (gen !== session.speechGeneration || !isOpen() || !tts.audioBase64) return;
 
             const pcm8k = downsample24kWavTo8kPcm(tts.audioBase64);
@@ -470,7 +473,7 @@ export const initPlivoSocket = (wss) => {
         let pending = '';
         try {
           const [sys] = getContext();
-          await generateReplyStream({
+          const opening = await generateReplyStream({
             messages: [
               sys,
               {
@@ -492,6 +495,9 @@ export const initPlivoSocket = (wss) => {
               }
             },
           });
+          session.totalCostInr += opening.costInr || 0;
+          session.cost.llm += opening.costInr || 0;
+          addLlmUnits(session.units, opening);
           const tail = stripControl(pending).text.trim();
           if (tail && gen === session.speechGeneration) speaker.queue(tail);
         } catch (err) {
@@ -676,6 +682,7 @@ export const initPlivoSocket = (wss) => {
           });
           session.totalCostInr += llm.costInr || 0;
           session.cost.llm += llm.costInr || 0;
+          addLlmUnits(session.units, llm);
 
           // flush the tail (skip a sentence cut off mid-way by the token limit)
           const tailFound = stripControl(pending);
@@ -826,6 +833,7 @@ export const initPlivoSocket = (wss) => {
         const sttSeconds = summary?.sessionSeconds ?? Math.round((Date.now() - s.startedAt) / 1000);
         s.cost.stt = estimateCostInr(sttSeconds);
         s.totalCostInr += s.cost.stt;
+        s.units.sttSeconds = Number(sttSeconds.toFixed(2));
 
         const durationSec = Math.max(1, Math.round((Date.now() - s.startedAt) / 1000));
         await prisma.outreachCallLog
@@ -838,7 +846,7 @@ export const initPlivoSocket = (wss) => {
               ...(s.endReason && { notes: s.endReason }),
               // increment, not set: the Plivo telephony cost may already have been added by the hangup callback
               estimatedCostInr: { increment: Number(s.totalCostInr.toFixed(6)) },
-              costBreakdown: { llm: Number(s.cost.llm.toFixed(6)), tts: Number(s.cost.tts.toFixed(6)), stt: Number(s.cost.stt.toFixed(6)) },
+              costBreakdown: { llm: Number(s.cost.llm.toFixed(6)), tts: Number(s.cost.tts.toFixed(6)), stt: Number(s.cost.stt.toFixed(6)), units: s.units },
             },
           })
           .catch(() => { });

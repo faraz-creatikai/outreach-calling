@@ -5,6 +5,7 @@ import prisma from '../config/prisma.js';
 import { transcribeAudioBuffer } from '../services/stt.service.js';
 import { generateReply } from '../services/llm.service.js';
 import { synthesizeSpeech } from '../services/tts.service.js';
+import { emptyUnits, addLlmUnits } from '../config/pricing.js';
 
 const activeSessions = new Map();
 const RECORDINGS_DIR = path.join(process.cwd(), 'uploads', 'recordings');
@@ -76,6 +77,8 @@ export const initCallSocket = (wss) => {
         transcript: [],
         audioChunks: [],
         totalCostInr: 0,
+        cost: { llm: 0, tts: 0, stt: 0 }, // browser-test STT (REST) is not metered
+        units: emptyUnits(),
         isProcessing: false,
         hadError: false,
       };
@@ -117,6 +120,8 @@ export const initCallSocket = (wss) => {
             });
             summary = sumRes.text || null;
             s.totalCostInr += sumRes.costInr || 0;
+            s.cost.llm += sumRes.costInr || 0;
+            addLlmUnits(s.units, sumRes);
           } catch {
             // Non-blocking
           }
@@ -135,6 +140,7 @@ export const initCallSocket = (wss) => {
               summary,
               recordingUrl,
               estimatedCostInr: Number(s.totalCostInr.toFixed(6)),
+              costBreakdown: { ...s.cost, units: s.units },
             },
           });
         } catch (dbErr) {
@@ -159,6 +165,8 @@ export const initCallSocket = (wss) => {
           language: session.sttLanguage,
         });
         session.totalCostInr += tts.costInr;
+        session.cost.tts += tts.costInr;
+        session.units.ttsChars += tts.charsUsed || 0;
 
         if (tts.audioBase64) {
           session.audioChunks.push(Buffer.from(tts.audioBase64, 'base64'));
@@ -186,6 +194,8 @@ export const initCallSocket = (wss) => {
             model: session.llmModel,
           });
           session.totalCostInr += llm.costInr;
+          session.cost.llm += llm.costInr;
+          addLlmUnits(session.units, llm);
 
           if (llm.text) {
             await speakAssistant(llm.text);

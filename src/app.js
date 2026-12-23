@@ -6,6 +6,7 @@ import plivoRoutes from './routes/plivo.routes.js';
 import tenantRoutes from './routes/tenant.routes.js';
 import authRoutes from './routes/auth.routes.js';
 import incomingForwardRoutes from './routes/incoming.routes.js';
+import usageRoutes from './routes/usage.routes.js';
 import ApiError from './utils/ApiError.js';
 import { errorHandler } from './middlewares/errorHandler.js';
 
@@ -60,6 +61,7 @@ app.use('/api/auth', authRoutes);
 app.use('/api/tenants', tenantRoutes);
 app.use('/api/agents', agentRoutes);
 app.use('/api/calls', callRoutes);
+app.use('/api/usage', usageRoutes);
 
 // 404 handler routed through global errorHandler
 app.use((req, _res, next) => {

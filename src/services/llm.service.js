@@ -1,4 +1,5 @@
 import ApiError from '../utils/ApiError.js';
+import { rates } from '../config/pricing.js';
 
 const SARVAM_BASE_URL = 'https://api.sarvam.ai/v2/chat/completions';
 const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
@@ -6,6 +7,23 @@ const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models
 // Remove any <think>...</think> reasoning a model may leak into spoken text
 const stripThink = (t = '') =>
   t.replace(/<think>[\s\S]*?<\/think>/g, '').replace(/<think>[\s\S]*$/, '').trim();
+
+// Cost + raw token counts for one Sarvam request. Cached input tokens are billed at a lower rate.
+const sarvamUsage = (inputTokens, outputTokens, cachedTokens, usageEstimated) => {
+  const cached = Math.min(cachedTokens || 0, inputTokens);
+  return {
+    inputTokens,
+    outputTokens,
+    cachedTokens: cached,
+    usageEstimated,
+    tokensUsed: inputTokens + outputTokens,
+    costInr:
+      ((inputTokens - cached) * rates.llmInputInrPerM() +
+        cached * rates.llmCachedInrPerM() +
+        outputTokens * rates.llmOutputInrPerM()) /
+      1_000_000,
+  };
+};
 
 export const generateSarvamReply = async ({
   messages,
@@ -41,14 +59,14 @@ export const generateSarvamReply = async ({
   const replyText = stripThink(data.choices?.[0]?.message?.content || '');
   const usage = data.usage || { prompt_tokens: 0, completion_tokens: 0 };
 
-  const costInr =
-    (usage.prompt_tokens / 1_000_000) * 10 +
-    (usage.completion_tokens / 1_000_000) * 25;
-
   return {
     text: replyText,
-    tokensUsed: (usage.prompt_tokens || 0) + (usage.completion_tokens || 0),
-    costInr,
+    ...sarvamUsage(
+      usage.prompt_tokens || 0,
+      usage.completion_tokens || 0,
+      usage.prompt_tokens_details?.cached_tokens,
+      !data.usage
+    ),
   };
 };
 
@@ -58,6 +76,9 @@ export const generateSarvamReply = async ({
 // can start on the first sentence instead of waiting for the whole reply.
 // Falls back to a normal request if the stream is unavailable.
 // ============================================================================
+// Ask Sarvam for exact token counts on streamed replies. Switched off until restart if Sarvam rejects the setting.
+let askForUsage = true;
+
 export const generateSarvamReplyStream = async ({
   messages,
   model = 'sarvam-105b-conversations',
@@ -71,9 +92,8 @@ export const generateSarvamReplyStream = async ({
   }
 
   const controller = new AbortController();
-  let response;
-  try {
-    response = await fetch(SARVAM_BASE_URL, {
+  const request = (withUsage) =>
+    fetch(SARVAM_BASE_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -85,9 +105,21 @@ export const generateSarvamReplyStream = async ({
         temperature,
         max_tokens: maxTokens,
         stream: true,
+        ...(withUsage && { stream_options: { include_usage: true } }),
       }),
       signal: controller.signal,
     });
+
+  let response;
+  try {
+    const withUsage = askForUsage;
+    response = await request(withUsage);
+    // Rejected request: retry at once exactly as before (still streaming, counts estimated)
+    if (withUsage && (response.status === 400 || response.status === 422)) {
+      console.error('[Sarvam Usage Fallback]:', response.status, await response.text().catch(() => ''));
+      response = await request(false);
+      if (response.ok) askForUsage = false;
+    }
   } catch (err) {
     console.error('[Sarvam Stream Connect Error]:', err.message);
   }
@@ -153,9 +185,11 @@ export const generateSarvamReplyStream = async ({
   const text = stripThink(raw);
   const promptTokens = usage?.prompt_tokens ?? Math.round(JSON.stringify(messages).length / 3);
   const completionTokens = usage?.completion_tokens ?? Math.round(text.length / 3);
-  const costInr = (promptTokens / 1_000_000) * 10 + (completionTokens / 1_000_000) * 25;
-
-  return { text, finishReason, tokensUsed: promptTokens + completionTokens, costInr };
+  return {
+    text,
+    finishReason,
+    ...sarvamUsage(promptTokens, completionTokens, usage?.prompt_tokens_details?.cached_tokens, !usage),
+  };
 };
 
 export const generateGeminiReply = async ({
@@ -229,4 +263,4 @@ export const generateGeminiReply = async ({
 
 // Active alias so call.socket.js only imports `generateReply`
 export const generateReply = generateSarvamReply;
-export const generateReplyStream = generateSarvamReplyStream;
+export const generateReplyStream = generateSarvamReplyStream;

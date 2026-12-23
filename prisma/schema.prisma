@@ -167,3 +167,14 @@ model OutreachIncomingCallLog {
 
   @@index([tenantId, createdAt])
 }
+
+// Balance typed in by the platform admin from the provider dashboard (Sarvam / Bakbak have no balance API).
+// Remaining = latest checkpoint - cost metered by this server since then.
+model OutreachBalanceCheckpoint {
+  id         String   @id @default(uuid())
+  provider   String // "sarvam" | "bakbak"
+  balanceInr Float
+  createdAt  DateTime @default(now())
+
+  @@index([provider, createdAt])
+}

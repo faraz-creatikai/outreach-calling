@@ -1,4 +1,5 @@
 import ApiError from '../utils/ApiError.js';
+import { rates } from '../config/pricing.js';
 
 // ============================================================================
 // SPEAKABLE-TEXT GUARD
@@ -210,7 +211,7 @@ const bakbakAdapter = {
     }
 
     const charsUsed = text.length;
-    const costInr = (charsUsed / 1000) * (resolvedModel === 'm1' ? 0.39 : 0.25);
+    const costInr = (charsUsed / 1000) * rates.ttsInrPer1k(resolvedModel);
 
     return { audioBase64, mimeType, charsUsed, costInr };
   },

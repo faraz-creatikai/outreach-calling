@@ -1,5 +1,6 @@
 import WebSocket from 'ws';
 import { EventEmitter } from 'events';
+import { rates } from '../config/pricing.js';
 
 // ============================================================================
 // SARVAM SAARAS V4 REAL-TIME STT  (wss://api.sarvam.ai/speech-to-text-realtime/ws)
@@ -31,7 +32,7 @@ const envNum = (k, d) => {
 };
 
 export const estimateSarvamSttCostInr = (audioSeconds) =>
-  (Math.max(0, audioSeconds) / 3600) * envNum('SARVAM_STT_INR_PER_HOUR', 30);
+  (Math.max(0, audioSeconds) / 3600) * rates.sttInrPerHour();
 
 export class SarvamStreamingSession extends EventEmitter {
   constructor({ callId, languageCode = 'hi-IN', keyterms = [] }) {
