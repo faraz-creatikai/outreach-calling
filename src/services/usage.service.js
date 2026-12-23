@@ -24,7 +24,7 @@ const forEachCall = async (where, fn) => {
   for (;;) {
     const rows = await prisma.outreachCallLog.findMany({
       where,
-      select: { id: true, createdAt: true, mode: true, durationSec: true, costBreakdown: true, telephonyCostInr: true },
+      select: { id: true, createdAt: true, mode: true, durationSec: true, costBreakdown: true, telephonyCostInr: true, estimatedCostInr: true },
       orderBy: { id: 'asc' },
       take: BATCH,
       ...(cursor && { cursor: { id: cursor }, skip: 1 }),
@@ -106,6 +106,8 @@ export const buildUsageReport = async (tenantId, q = {}) => {
     days.set(d, { date: d, calls: 0, llm: 0, tts: 0, stt: 0, telephony: 0, ...emptyUnits() });
   }
 
+  let otherInr = 0; // cost of calls that was never split by service (mostly older calls)
+
   await forEachCall(
     {
       tenantId,
@@ -115,6 +117,7 @@ export const buildUsageReport = async (tenantId, q = {}) => {
       const day = days.get(toIstDay(c.createdAt));
       const b = c.costBreakdown || {};
       const spend = { llm: Number(b.llm) || 0, tts: Number(b.tts) || 0, stt: Number(b.stt) || 0, telephony: Number(c.telephonyCostInr) || 0 };
+      otherInr += Math.max(0, (Number(c.estimatedCostInr) || 0) - spend.llm - spend.tts - spend.stt - spend.telephony);
       calls.total += 1;
       calls.talkSeconds += c.durationSec || 0;
       if (c.telephonyCostInr !== null) calls.telephonyBilled += 1;
@@ -170,7 +173,8 @@ export const buildUsageReport = async (tenantId, q = {}) => {
         usage: { billedCalls: calls.telephonyBilled, callsWithoutCost: calls.telephonyMissing, talkSeconds: calls.talkSeconds },
       },
     ],
-    totalCostInr: r4(cost.llm + cost.tts + cost.stt + cost.telephony),
+    totalCostInr: r4(cost.llm + cost.tts + cost.stt + cost.telephony + otherInr),
+    otherCostInr: r4(otherInr),
     calls: { total: calls.total, withUnitDetail: calls.withUnitDetail },
     accounts: {
       sarvam: { ...sarvam, covers: ['stt', 'llm'], topUpUrl: urls.sarvam },
