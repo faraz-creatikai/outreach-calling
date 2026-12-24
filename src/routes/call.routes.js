@@ -97,7 +97,7 @@ router.post('/start', async (req, res, next) => {
 // List Call Logs (supports filtering by initiatedByAdminId for non-admin CRM users)
 router.get('/', async (req, res, next) => {
   try {
-    const { initiatedByAdminId, externalCustomerId, batchId, status, limit = 50 } = req.query;
+    const { initiatedByAdminId, externalCustomerId, batchId, status, ids, limit = 50 } = req.query;
 
     // Auto-close orphaned calls. A live call gets no DB update while people talk,
     // so IN_PROGRESS needs a longer limit (assumes no call lasts over an hour).
@@ -121,6 +121,7 @@ router.get('/', async (req, res, next) => {
         ...(externalCustomerId && { externalCustomerId: String(externalCustomerId) }),
         ...(batchId && { batchId: String(batchId) }),
         ...(status && { status }),
+        ...(ids && { id: { in: String(ids).split(',') } }),
       },
       include: {
         agent: { select: { id: true, name: true } },
