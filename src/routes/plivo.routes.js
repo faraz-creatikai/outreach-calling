@@ -128,24 +128,26 @@ router.post('/hangup', async (req, res) => {
   // Never answered / declined / cut while ringing => NO_ANSWER. Only real network or number errors => FAILED.
   const NOT_ANSWERED = ['NO_ANSWER', 'NO_USER_RESPONSE', 'ORIGINATOR_CANCEL', 'REJECT', 'BUSY', 'CANCEL', 'TIMEOUT', 'ABSENT', 'DECLINE'];
   const REAL_FAILURE = ['UNALLOCATED', 'INVALID', 'TEMPORARY_FAILURE', 'NETWORK', 'CONGESTION', 'UNAVAILABLE', 'OUT_OF_ORDER', 'INTERWORKING', 'RECOVERY', 'BLOCKED'];
-
   let status = 'COMPLETED';
+  let reason = null;
   if (duration === 0) {
-    if (NOT_ANSWERED.some((w) => causeText.includes(w)) || ['busy', 'no-answer', 'timeout', 'cancel'].includes(callStatus) || source === 'callee') {
-      status = 'NO_ANSWER';
-    } else if (REAL_FAILURE.some((w) => causeText.includes(w)) || callStatus === 'failed') {
-      status = 'FAILED';
-    } else {
-      status = 'NO_ANSWER'; // zero talk time and no error: the call was never picked up
-    }
+    const name = req.body.HangupCauseName || req.body.HangupCause || 'Unknown';
+    const code = req.body.HangupCauseCode || '-';
+    const unanswered = ['RING_TIMEOUT', 'NO_ANSWER', 'NO_USER_RESPONSE', 'ORIGINATOR_CANCEL']
+      .some((w) => causeText.includes(w));
+    const declined = source === 'callee';
+
+    status = unanswered || declined ? 'NO_ANSWER' : 'FAILED';
+    reason = `${declined ? 'Declined by recipient' : name} (code ${code}, source ${source || '-'})`;
   }
 
   if (callId) {
     await prisma.outreachCallLog
       .update({
         where: { id: callId },
-        data: {
+                data: {
           status,
+          ...(reason && { notes: reason }),
           ...(duration > 0 && { durationSec: duration }),
         },
       })
