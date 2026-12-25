@@ -7,6 +7,7 @@ import { generateReplyStream } from '../services/llm.service.js';
 import { keysFrom } from '../services/tenantKeys.service.js';
 import { synthesizeSpeech, toSpeakable } from '../services/tts.service.js';
 import { emptyUnits, addLlmUnits } from '../config/pricing.js';
+import { buildLeadBlock } from '../services/leadContext.service.js';
 
 const plivoSessions = new Map();
 
@@ -293,6 +294,7 @@ export const initPlivoSocket = (wss) => {
       const transferAfterSec = transferNumber ? callLog.agent?.transferAfterSec || null : null;
       const systemPrompt =
         basePrompt +
+        buildLeadBlock(callLog.leadContext) +
         VOICE_RULES +
         buildLanguageRules(callLog.agent?.language) +
         ACCURACY_RULES +

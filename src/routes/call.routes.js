@@ -4,6 +4,7 @@ import ApiError from '../utils/ApiError.js';
 import { tenantAuth } from '../middlewares/tenantAuth.js';
 import { placePlivoOutboundCall } from '../services/plivo.service.js';
 import { buildCallReport } from '../services/callReport.service.js';
+import { cleanLeadContext } from '../services/leadContext.service.js';
 
 const router = Router();
 router.use(tenantAuth());
@@ -21,6 +22,7 @@ router.post('/start', async (req, res, next) => {
       mode = 'AI', // 'AI' | 'MANUAL' | 'WEB_TEST'
       batchId,
       batchName,
+      leadContext,
     } = req.body;
 
     if (!initiatedByAdminId || !recipientPhone) {
@@ -36,6 +38,8 @@ router.post('/start', async (req, res, next) => {
       }
     }
 
+    const lead = cleanLeadContext(leadContext);
+
     const callLog = await prisma.outreachCallLog.create({
       data: {
         tenantId: req.tenant.id,
@@ -49,6 +53,7 @@ router.post('/start', async (req, res, next) => {
         status: 'QUEUED',
         batchId: batchId || null,
         batchName: batchName || null,
+        ...(lead.length && { leadContext: lead }),
       },
       include: { agent: { select: { id: true, name: true, ttsVoiceId: true } } },
     });

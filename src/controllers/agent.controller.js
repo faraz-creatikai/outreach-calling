@@ -2,6 +2,7 @@ import prisma from '../config/prisma.js';
 import ApiError from '../utils/ApiError.js';
 import { getTenantKeys } from '../services/tenantKeys.service.js';
 import { listVoices, resolveValidVoiceId } from '../services/tts.service.js';
+import { cleanLeadFields } from '../services/leadContext.service.js';
 
 // ---- optional call-control fields (blank / null = off) ----
 const blank = (v) => v === undefined || v === null || String(v).trim() === '';
@@ -79,6 +80,7 @@ export const createAgent = async (req, res, next) => {
         greetingMessage: greetingMessage?.trim() || null,
         llmModel: llmModel || 'sarvam-105b-conversations',
         ttsVoiceId: validVoiceId,
+        leadFields: cleanLeadFields(req.body.leadFields),
         ...callControl,
       },
     });
@@ -117,7 +119,7 @@ export const updateAgent = async (req, res, next) => {
       throw new ApiError(404, 'Voice agent not found');
     }
 
-    const { name, language, systemPrompt, greetingMessage, llmModel, ttsVoiceId, isActive } =
+    const { name, language, systemPrompt, greetingMessage, llmModel, ttsVoiceId, isActive, leadFields } =
       req.body;
 
     const validVoiceId =
@@ -134,6 +136,7 @@ export const updateAgent = async (req, res, next) => {
         ...(llmModel !== undefined && { llmModel: llmModel || 'sarvam-105b-conversations' }),
         ...(validVoiceId !== undefined && { ttsVoiceId: validVoiceId }),
         ...(isActive !== undefined && { isActive: Boolean(isActive) }),
+        ...(leadFields !== undefined && { leadFields: cleanLeadFields(leadFields) }),
         ...callControl,
       },
     });

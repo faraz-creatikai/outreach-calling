@@ -76,6 +76,8 @@ model OutreachVoiceAgent {
   transferNumber     String? // E.164 number a call can be transferred to (by script or by timer)
   transferAfterSec   Int? // auto-transfer to transferNumber after this many seconds (breaks the script)
 
+  leadFields Json? // CRM field names whose values this agent is given on a call
+
   callLogs OutreachCallLog[]
 
   createdAt DateTime @default(now())
@@ -105,6 +107,7 @@ model OutreachCallLog {
 
   recipientName  String?
   recipientPhone String
+  leadContext    Json? // [{ label, value }] sent by the CRM for this call
 
   agentId String?
   agent   OutreachVoiceAgent? @relation(fields: [agentId], references: [id], onDelete: SetNull)

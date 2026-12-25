@@ -7,6 +7,7 @@ import { generateReply } from '../services/llm.service.js';
 import { keysFrom } from '../services/tenantKeys.service.js';
 import { synthesizeSpeech } from '../services/tts.service.js';
 import { emptyUnits, addLlmUnits } from '../config/pricing.js';
+import { buildLeadBlock } from '../services/leadContext.service.js';
 
 const activeSessions = new Map();
 const RECORDINGS_DIR = path.join(process.cwd(), 'uploads', 'recordings');
@@ -60,8 +61,9 @@ export const initCallSocket = (wss) => {
       const baseOrigin = `${protocol}://${req.headers.host}`;
 
       const systemPrompt =
-        callLog.agent?.systemPrompt ||
-        'You are a helpful, polite calling assistant speaking natural conversational Hinglish. Keep replies short (1-2 sentences) suitable for a phone call.';
+        (callLog.agent?.systemPrompt ||
+          'You are a helpful, polite calling assistant speaking natural conversational Hinglish. Keep replies short (1-2 sentences) suitable for a phone call.') +
+        buildLeadBlock(callLog.leadContext);
       const voiceId = callLog.agent?.ttsVoiceId || null;
       const greeting =
         callLog.agent?.greetingMessage ||
