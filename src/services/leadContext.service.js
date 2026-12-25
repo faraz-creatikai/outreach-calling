@@ -46,3 +46,15 @@ How to use them:
 - They may be old or wrong. If the person says something different, trust the person.
 - Never reveal internal labels or notes (for example lead temperature or customer type).`;
 };
+
+// Greeting placeholders: {{name}}, {{city}}, {{sub location}} ... use the same lead details.
+// {{name|aap}} says "aap" when that detail is missing. Without a fallback it is left out.
+export const fillGreeting = (text, input) => {
+  const key = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
+  const values = new Map(cleanLeadContext(input).map((i) => [key(i.label), i.value]));
+  return String(text || '')
+    .replace(/\{\{\s*([^{}|]+?)\s*(?:\|([^{}]*))?\}\}/g, (_, name, fallback) => values.get(key(name)) || (fallback || '').trim())
+    .replace(/\s+([,.!?।])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+};

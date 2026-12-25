@@ -7,7 +7,7 @@ import { generateReply } from '../services/llm.service.js';
 import { keysFrom } from '../services/tenantKeys.service.js';
 import { synthesizeSpeech } from '../services/tts.service.js';
 import { emptyUnits, addLlmUnits } from '../config/pricing.js';
-import { buildLeadBlock } from '../services/leadContext.service.js';
+import { buildLeadBlock, fillGreeting } from '../services/leadContext.service.js';
 
 const activeSessions = new Map();
 const RECORDINGS_DIR = path.join(process.cwd(), 'uploads', 'recordings');
@@ -66,7 +66,7 @@ export const initCallSocket = (wss) => {
         buildLeadBlock(callLog.leadContext);
       const voiceId = callLog.agent?.ttsVoiceId || null;
       const greeting =
-        callLog.agent?.greetingMessage ||
+        fillGreeting(callLog.agent?.greetingMessage, callLog.leadContext) ||
         'Namaste! Main AI assistant bol rahi hoon, kaise madad kar sakti hoon aapki?';
 
       const keys = keysFrom(callLog.tenant?.providerKey);
