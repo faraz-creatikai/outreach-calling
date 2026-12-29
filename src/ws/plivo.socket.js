@@ -999,7 +999,7 @@ export const initPlivoSocket = (wss) => {
               costBreakdown: { llm: Number(s.cost.llm.toFixed(6)), tts: Number(s.cost.tts.toFixed(6)), stt: Number(s.cost.stt.toFixed(6)), units: s.units },
             },
           })
-          .catch(() => { });
+          .catch((e) => console.error(`[Plivo][${callId}] call log save failed:`, e.message));
       });
 
       let loggedFirstFrame = false;
