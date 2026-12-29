@@ -9,6 +9,12 @@ const HI_SUBJECT = '(?:जिस|जिन) ?(?:नंबर|नम्बर|व
 const ROMAN_SUBJECT = '(?:jis|jin) (?:number|vyakti|upbhokta|grahak|subscriber)';
 
 const PATTERNS = {
+  // phone call-screening assistants: they ask who is calling, then ring the person
+  screening: [
+    'record(?:ed)? your name', '(?:say|state|tell me) your name and', 'your name and (?:the )?reason for (?:your )?call',
+    'see if (?:this|the) person is available', '(?:using|use) (?:a )?(?:call )?screening', 'screening (?:service|assistant)',
+    'अपना नाम (?:और|तथा) (?:कॉल|call) (?:करने )?(?:का|की) (?:कारण|वजह)', 'apna naam (?:aur|or) (?:call|calling) (?:karne )?(?:ka|ki) (?:reason|wajah|karan)',
+  ],
   // checked first: "your call is on hold" must pause the call, not end it
   hold: [
     '(?:your )?call (?:is|has been)(?: put| placed| kept)? on hold',
@@ -40,7 +46,7 @@ const PATTERNS = {
 
 const COMPILED = Object.entries(PATTERNS).map(([kind, list]) => [kind, new RegExp(list.join('|'), 'iu')]);
 
-// 'hold' | 'voicemail' | 'unavailable' | null
+// 'screening' | 'hold' | 'voicemail' | 'unavailable' | null
 export const classifyLine = (text) => {
   const t = String(text || '').normalize('NFC').replace(/[’]/g, "'").replace(/[,;:]/g, ' ').replace(/\s+/g, ' ');
   return COMPILED.find(([, re]) => re.test(t))?.[0] || null;
@@ -108,3 +114,10 @@ export const createToneDetector = () => {
     return ringing;
   };
 };
+
+// Second check, by meaning, for wordings no phrase list covers
+export const LINE_JUDGE_PROMPT = `You label one utterance heard on an outbound phone call, transcribed by speech-to-text (any language, may contain errors).
+SCREENER: an automated assistant asking the caller to give their name or reason for calling.
+MACHINE: any other automated or recorded speech: voicemail greeting (also a personal one in the owner's own voice), network announcement, hold or please-wait message, IVR menu, caller tune or song lyrics.
+HUMAN: a real person talking to the caller now. If unsure, answer HUMAN.
+Answer with exactly one word: HUMAN, SCREENER or MACHINE.`;

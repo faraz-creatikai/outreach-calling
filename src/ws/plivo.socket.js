@@ -3,12 +3,12 @@ import prisma from '../config/prisma.js';
 import { createStreamingStt } from '../services/stt-stream.service.js';
 import { hangupPlivoCall, transferPlivoCall } from '../services/plivo.service.js';
 import { pendingTransfers } from '../services/transferState.js';
-import { generateReplyStream } from '../services/llm.service.js';
+import { generateReply, generateReplyStream } from '../services/llm.service.js';
 import { keysFrom } from '../services/tenantKeys.service.js';
 import { synthesizeSpeech, toSpeakable } from '../services/tts.service.js';
 import { emptyUnits, addLlmUnits } from '../config/pricing.js';
 import { buildLeadBlock, fillGreeting } from '../services/leadContext.service.js';
-import { classifyLine, createToneDetector } from '../services/lineState.service.js';
+import { classifyLine, createToneDetector, LINE_JUDGE_PROMPT } from '../services/lineState.service.js';
 
 const plivoSessions = new Map();
 
@@ -26,6 +26,7 @@ const SENTENCE_MIN_CHARS = Math.max(6, num(process.env.SENTENCE_MIN_CHARS, 14));
 const HOLD_MAX_MS = num(process.env.HOLD_MAX_SEC, 45) * 1000; // hang up if nobody comes back from hold / ringing
 const VOICEMAIL_WAIT_MS = num(process.env.VOICEMAIL_WAIT_SEC, 30) * 1000; // silent wait after the last recorded message
 const WAIT_CAP_EXTRA_MS = 60000; // a looping recording cannot keep the call open longer than wait + this
+const JUDGE_TIMEOUT_MS = 2500; // no verdict in time = treat as a person
 const TONE_DETECT = process.env.RING_TONE_DETECT !== 'false';
 const LLM_MAX_TOKENS = num(process.env.LLM_MAX_TOKENS, 320);
 const HISTORY_MESSAGES = 24; // enough memory to follow the script and not repeat questions
@@ -59,7 +60,7 @@ const buildLanguageRules = (lang) => `
 const ACCURACY_RULES = `
 
 [AUTOMATED MESSAGES]
-- If the "caller" is clearly a recorded or automated message (voicemail, "not reachable", "leave a message", beep, IVR menu) and not a person, do not talk to it: reply with only [WAIT] (a person may still pick up).
+- If the "caller" is clearly a recorded or automated message (voicemail, call screening that asks for a name and reason, "not reachable", "leave a message", beep, IVR menu) and not a person, do not talk to it: reply with only [WAIT] (a person may still pick up).
 - If it is a hold or please-wait announcement, a caller tune or song lyrics (the person may still come back), reply with only [WAIT].`;
 
 // Language of one spoken sentence, used to pick a same-named voice in that language ('hi' | 'en' | null = unsure)
@@ -331,10 +332,12 @@ export const initPlivoSocket = (wss) => {
         holding: false, // nobody is listening: the AI stays silent until a person speaks again
         holdTimer: null,
         waitStartedAt: 0, // first moment of the current wait
+        screened: false, // a call-screening assistant has been answered once
         missedOpening: false, // voicemail answered first: the person has not heard what the AI said
         lastToneAt: 0,
         heard: [], // recent caller finals: a recording is often split into several pieces
         resumeNote: '',
+        humanVerdicts: 0, // after two, replies are no longer double-checked
 
         // --- turn / playback state ---
         pendingSpeech: 0, // sentences queued for TTS/playback but not yet sent
@@ -396,6 +399,44 @@ export const initPlivoSocket = (wss) => {
         console.log(`[Plivo][${callId}] speech heard -> resuming`);
       };
 
+      // Call screening: answer once with who is calling (this is what the person sees), then stay silent
+      const onScreening = (text, isFinal) => {
+        waitForPerson('call screening');
+        if (!isFinal || session.screened) return;
+        session.screened = true;
+        session.missedOpening = true;
+        console.log(`[Plivo][${callId}] call screening detected: "${text}"`);
+        const intro = process.env.SCREENING_MESSAGE || greeting || FALLBACK_OPENING;
+        speakText(intro).catch((e) => console.error('[Plivo Screening Error]:', e.message || e));
+      };
+
+      // Ask the model whether this was a person, a screening assistant or a recording
+      const judgeLine = async (text) => {
+        let timer;
+        try {
+          const res = await Promise.race([
+            generateReply({
+              apiKey: session.keys.sarvam,
+              model: session.llmModel,
+              temperature: 0,
+              maxTokens: 10,
+              messages: [{ role: 'system', content: LINE_JUDGE_PROMPT }, { role: 'user', content: text }],
+            }),
+            new Promise((r) => { timer = setTimeout(() => r(null), JUDGE_TIMEOUT_MS); }),
+          ]);
+          if (!res) return 'HUMAN';
+          session.totalCostInr += res.costInr || 0;
+          session.cost.llm += res.costInr || 0;
+          addLlmUnits(session.units, res);
+          return /SCREENER|MACHINE/.exec(String(res.text).toUpperCase())?.[0] || 'HUMAN';
+        } catch (e) {
+          console.error(`[Plivo][${callId}] line check failed:`, e.message || e);
+          return 'HUMAN';
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
       // Returns true when the text came from a recording and must not be answered
       const handleRecording = (text, isFinal) => {
         const now = Date.now();
@@ -406,6 +447,8 @@ export const initPlivoSocket = (wss) => {
         if (isFinal) session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
         if (kind === 'hold') {
           enterHold('hold announcement');
+        } else if (kind === 'screening') {
+          onScreening(text, isFinal);
         } else {
           if (isFinal) console.log(`[Plivo][${callId}] ${kind} recording detected: "${text}"`);
           waitForPerson(kind === 'voicemail' ? 'voicemail' : 'unavailable message');
@@ -837,7 +880,7 @@ export const initPlivoSocket = (wss) => {
         // or 3+ real words even if partial confidence is still settling/null
         const clearPartial = hasConfidence
           ? (words.length >= BARGE_IN_MIN_WORDS && conf != null && conf >= BARGE_IN_MIN_CONF) ||
-          (words.length >= BARGE_IN_MIN_WORDS + 1 && (conf == null || conf >= 0.45))
+            (words.length >= BARGE_IN_MIN_WORDS + 1 && (conf == null || conf >= 0.45))
           : words.length >= BARGE_IN_MIN_WORDS || words.some((w) => STOP_WORDS.has(w));
 
         if (clearPartial) {
@@ -846,10 +889,7 @@ export const initPlivoSocket = (wss) => {
         }
       });
 
-      stt.on('final', (turnInfo) => {
-        session.lastCallerActivityAt = Date.now();
-        const alreadyCut = bargeLatched; // the partial-transcript barge-in already stopped the AI for this utterance
-        bargeLatched = false; // utterance finished: allow the next interruption
+      const onFinal = async (turnInfo, alreadyCut) => {
         const text = turnInfo.text;
         if (!text || !/[\p{L}\p{N}]/u.test(text)) return; // empty / punctuation-only final: ignore
 
@@ -861,6 +901,20 @@ export const initPlivoSocket = (wss) => {
 
         // Voicemail / unreachable / hold recordings: checked for the whole call, never answered
         if (handleRecording(text, true)) return;
+
+        // Early in the call (and while waiting) also judge by meaning. Very short replies ("hello", "haan") skip it.
+        if ((session.humanVerdicts < 2 || session.holding) && text.trim().split(/\s+/).length >= 4) {
+          const verdict = await judgeLine(text);
+          if (session.closing || session.finishing) return;
+          console.log(`[Plivo][${callId}] line check: ${verdict} "${text}"`);
+          if (verdict !== 'HUMAN') {
+            session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
+            if (verdict === 'SCREENER') onScreening(text, true);
+            else waitForPerson('recording');
+            return;
+          }
+          session.humanVerdicts += 1;
+        }
 
         if (session.holding) {
           // Resume only for clear speech with no tone around it (music and ring noise come through as junk text)
@@ -894,6 +948,14 @@ export const initPlivoSocket = (wss) => {
         }
 
         processCallerTurn(text, turnInfo).catch((e) => console.error('[Plivo Turn Error]:', e));
+      };
+      // one final at a time, in the order heard
+      let finals = Promise.resolve();
+      stt.on('final', (turnInfo) => {
+        session.lastCallerActivityAt = Date.now();
+        const alreadyCut = bargeLatched; // the partial-transcript barge-in already stopped the AI for this utterance
+        bargeLatched = false; // utterance finished: allow the next interruption
+        finals = finals.then(() => onFinal(turnInfo, alreadyCut)).catch((e) => console.error('[Plivo Turn Error]:', e));
       });
 
       stt.on('failed', async ({ reason }) => {
