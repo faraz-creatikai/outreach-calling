@@ -34,6 +34,13 @@ export const placePlivoOutboundCall = async ({ callId, toPhone }) => {
         hangup_url: hangupUrl,
         hangup_method: 'POST',
         ring_timeout: 35,
+        // Optional second layer (PLIVO_MACHINE_DETECTION=true): Plivo analyses the answered audio for voicemail
+        ...(process.env.PLIVO_MACHINE_DETECTION === 'true' && {
+          machine_detection: 'true',
+          machine_detection_time: 5000,
+          machine_detection_url: `${PUBLIC_BASE_URL}/api/plivo/machine?callId=${callId}`,
+          machine_detection_method: 'POST',
+        }),
       }),
     }
   );

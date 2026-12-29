@@ -3,6 +3,7 @@ import prisma from '../config/prisma.js';
 import { pendingTransfers } from '../services/transferState.js';
 import { buildPlivoStreamXml } from '../services/plivo.service.js';
 import { sendCallWebhook } from '../services/webhook.service.js';
+import { notifyMachine } from '../ws/plivo.socket.js';
 import { last10 } from '../utils/phone.js';
 
 const router = Router();
@@ -42,6 +43,14 @@ router.post('/answer', async (req, res) => {
 
   res.set('Content-Type', 'text/xml');
   res.send(buildPlivoStreamXml({ callId }));
+});
+
+// 1a. Asynchronous answering-machine detection result (only sent when PLIVO_MACHINE_DETECTION=true)
+router.post('/machine', async (req, res) => {
+  res.sendStatus(200);
+  const callId = String(req.query.callId || '');
+  // Never hangs up: the live call stays silent and waits for a person
+  if (String(req.body.Machine).toLowerCase() === 'true' && callId) notifyMachine(callId);
 });
 
 // 1b. Plivo fetches this when we transfer a live call. The number comes from the AGENT in the DB

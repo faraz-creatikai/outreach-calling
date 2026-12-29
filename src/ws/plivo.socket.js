@@ -8,6 +8,7 @@ import { keysFrom } from '../services/tenantKeys.service.js';
 import { synthesizeSpeech, toSpeakable } from '../services/tts.service.js';
 import { emptyUnits, addLlmUnits } from '../config/pricing.js';
 import { buildLeadBlock, fillGreeting } from '../services/leadContext.service.js';
+import { classifyLine, createToneDetector } from '../services/lineState.service.js';
 
 const plivoSessions = new Map();
 
@@ -22,7 +23,10 @@ const OPENING_MAX_REPEATS = num(process.env.OPENING_MAX_REPEATS, 1);
 const LOW_CONFIDENCE = num(process.env.STT_LOW_CONFIDENCE, 0.6); // below this the LLM is told the transcript may be wrong
 const STOP_AFTER_QUESTION = process.env.STOP_AFTER_QUESTION === 'true'; // OFF by default: never cuts what the prompt wants said
 const SENTENCE_MIN_CHARS = Math.max(6, num(process.env.SENTENCE_MIN_CHARS, 14)); // shorter pieces are merged with the next sentence
-const MACHINE_WINDOW_MS = num(process.env.MACHINE_DETECT_WINDOW_SEC, 45) * 1000; // voicemail/IVR is only checked early in the call
+const HOLD_MAX_MS = num(process.env.HOLD_MAX_SEC, 45) * 1000; // hang up if nobody comes back from hold / ringing
+const VOICEMAIL_WAIT_MS = num(process.env.VOICEMAIL_WAIT_SEC, 30) * 1000; // silent wait after the last recorded message
+const WAIT_CAP_EXTRA_MS = 60000; // a looping recording cannot keep the call open longer than wait + this
+const TONE_DETECT = process.env.RING_TONE_DETECT !== 'false';
 const LLM_MAX_TOKENS = num(process.env.LLM_MAX_TOKENS, 320);
 const HISTORY_MESSAGES = 24; // enough memory to follow the script and not repeat questions
 
@@ -55,7 +59,8 @@ const buildLanguageRules = (lang) => `
 const ACCURACY_RULES = `
 
 [AUTOMATED MESSAGES]
-- If the "caller" is clearly a recorded or automated message (voicemail, "not reachable", "leave a message", beep, IVR menu) and not a person, do not talk to it: reply with only [END_CALL].`;
+- If the "caller" is clearly a recorded or automated message (voicemail, "not reachable", "leave a message", beep, IVR menu) and not a person, do not talk to it: reply with only [WAIT] (a person may still pick up).
+- If it is a hold or please-wait announcement, a caller tune or song lyrics (the person may still come back), reply with only [WAIT].`;
 
 // Language of one spoken sentence, used to pick a same-named voice in that language ('hi' | 'en' | null = unsure)
 const HINDI_ROMAN = new Set(['hai', 'hain', 'hoon', 'hun', 'ho', 'tha', 'thi', 'the', 'aap', 'aapka', 'aapki', 'aapko', 'aapke', 'main', 'mujhe', 'mera', 'meri', 'hum', 'hamari', 'hamara', 'kya', 'kyun', 'kyu', 'nahi', 'nahin', 'nhi', 'ji', 'haan', 'han', 'theek', 'thik', 'accha', 'achha', 'bhi', 'toh', 'ka', 'ki', 'ke', 'ko', 'se', 'mein', 'par', 'kaise', 'kab', 'abhi', 'kripya', 'dhanyavaad', 'dhanyavad', 'namaste', 'bol', 'rahi', 'raha', 'rahe', 'karna', 'kar', 'karke', 'kijiye', 'sakta', 'sakti', 'chahiye', 'liye', 'wala', 'wali', 'bataiye', 'batao', 'baat', 'kuch', 'koi', 'aur', 'lekin', 'agar', 'yeh', 'ye', 'woh', 'wo', 'sir', 'madam']);
@@ -76,11 +81,13 @@ const detectLiveLang = (t) => {
 };
 
 // Control tokens the AI may put at the END of a reply (spoken text never contains them)
-const CONTROL_RE = /\[\s*(END_CALL|TRANSFER_CALL)\s*\]/gi;
+const CONTROL_RE = /\[\s*(END_CALL|TRANSFER_CALL|WAIT)\s*\]/gi;
 const stripControl = (text) => {
   let action = null;
   const clean = text.replace(CONTROL_RE, (_, t) => {
-    if (!action || t.toUpperCase() === 'TRANSFER_CALL') action = t.toUpperCase() === 'TRANSFER_CALL' ? 'TRANSFER' : 'END';
+    const token = t.toUpperCase();
+    if (token === 'TRANSFER_CALL') action = 'TRANSFER';
+    else if (!action) action = token === 'WAIT' ? 'WAIT' : 'END';
     return '';
   });
   return { text: clean, action };
@@ -200,20 +207,6 @@ const createQuietGain = () => {
 const realWords = (text) =>
   (String(text || '').toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) || []).filter((w) => !BACKCHANNEL.has(w));
 
-// Voicemail / IVR / operator recordings are transcribed as "caller speech" and used to get a full sales conversation.
-// Detect them in the first seconds of the call and hang up instead of talking to a machine.
-const MACHINE_RE = new RegExp(
-  [
-    'voice ?mail', 'leave (?:a|your) message', 'after the (?:tone|beep)', 'at the tone', 'record your message',
-    '(?:person|number|subscriber|customer) you(?: are|\'re|\'ve)?.{0,30}(?:reach|calling|dial)',
-    'not (?:reachable|answering)', '(?:switched|turned) off', 'out of (?:coverage|service)',
-    'cannot be completed',
-    'पहुँच से बाहर', 'पहुंच से बाहर', 'स्विच(?:्ड)? ऑफ', 'वॉइस ?मेल', 'संदेश छोड', 'बीप', 'डायल किया',
-  ].join('|'),
-  'i'
-);
-const looksLikeMachine = (text) => String(text).split(/\s+/).length <= 30 && MACHINE_RE.test(text);
-
 const STT_DOWN_APOLOGY = {
   hi: 'Sorry, abhi hamare system mein thodi technical problem aa gayi hai. Hum aapko thodi der baad call karte hain. Dhanyavaad!',
   en: "Sorry, we're having a technical problem on our side. We'll call you back shortly. Thank you!",
@@ -270,6 +263,8 @@ const takeSentence = (text) => {
 };
 
 const ASKS_QUESTION = /[?？]["')\]]?$/;
+
+export const notifyMachine = (callId) => plivoSessions.get(callId)?.onMachine?.();
 
 export const initPlivoSocket = (wss) => {
   wss.on('connection', async (ws, req) => {
@@ -332,6 +327,15 @@ export const initPlivoSocket = (wss) => {
         closing: false, // true once the call is ending: finals are only appended to the transcript
         sttDown: false,
 
+        // --- hold / ringing ---
+        holding: false, // nobody is listening: the AI stays silent until a person speaks again
+        holdTimer: null,
+        waitStartedAt: 0, // first moment of the current wait
+        missedOpening: false, // voicemail answered first: the person has not heard what the AI said
+        lastToneAt: 0,
+        heard: [], // recent caller finals: a recording is often split into several pieces
+        resumeNote: '',
+
         // --- turn / playback state ---
         pendingSpeech: 0, // sentences queued for TTS/playback but not yet sent
         playingUntil: 0, // wall-clock time when audio already sent to Plivo finishes playing
@@ -354,6 +358,59 @@ export const initPlivoSocket = (wss) => {
           ws.send(JSON.stringify({ event: 'clearAudio', streamId: session.streamId }));
         }
         console.log(`[Plivo][${callId}] barge-in -> AI stopped`);
+      };
+
+      // ----- hold / ringing / recordings -----
+      const enterHold = (why, waitMs = HOLD_MAX_MS) => {
+        session.heard = [];
+        if (session.closing || session.finishing) return;
+        if (!session.holding) {
+          session.holding = true;
+          console.log(`[Plivo][${callId}] waiting (${why}) -> AI silent`);
+          triggerBargeIn(); // stop speaking and cancel any reply still being generated
+        }
+        // every new recorded message / ring restarts the wait, up to a hard cap
+        if (!session.waitStartedAt) session.waitStartedAt = Date.now();
+        const capLeft = session.waitStartedAt + waitMs + WAIT_CAP_EXTRA_MS - Date.now();
+        clearTimeout(session.holdTimer);
+        session.holdTimer = setTimeout(() => {
+          if (session.holding) doEndCall(`No person on the line: ${why}`).catch(() => { });
+        }, Math.max(0, Math.min(waitMs, capLeft)));
+        session.timers.push(session.holdTimer);
+      };
+
+      const waitForPerson = (why) => {
+        if (!session.messages.some((m) => m.role === 'user')) session.missedOpening = true;
+        enterHold(why, VOICEMAIL_WAIT_MS);
+      };
+      // used by Plivo machine detection; ignored once a conversation is under way
+      session.onMachine = () => { if (session.turn === 0) waitForPerson('Plivo detected voicemail'); };
+
+      const exitHold = () => {
+        session.holding = false;
+        clearTimeout(session.holdTimer);
+        session.resumeNote = '[LINE] The call was just waiting on voicemail, hold or ringing. If the latest words are still a recording, reply with only [WAIT]. If a real person is speaking, '
+          + (session.missedOpening
+            ? 'they did not hear anything you said earlier: greet them and give your opening again, even though it is in the history.'
+            : 'check they are there and continue where you left off.');
+        console.log(`[Plivo][${callId}] speech heard -> resuming`);
+      };
+
+      // Returns true when the text came from a recording and must not be answered
+      const handleRecording = (text, isFinal) => {
+        const now = Date.now();
+        session.heard = session.heard.filter((h) => now - h.at < 15000);
+        const kind = classifyLine(text) || classifyLine([...session.heard.map((h) => h.text), text].join(' '));
+        if (isFinal) session.heard.push({ text, at: now });
+        if (!kind) return false;
+        if (isFinal) session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
+        if (kind === 'hold') {
+          enterHold('hold announcement');
+        } else {
+          if (isFinal) console.log(`[Plivo][${callId}] ${kind} recording detected: "${text}"`);
+          waitForPerson(kind === 'voicemail' ? 'voicemail' : 'unavailable message');
+        }
+        return true;
       };
 
       // ----- history helpers -----
@@ -388,6 +445,7 @@ export const initPlivoSocket = (wss) => {
           clock += ` The call is automatically cut in ${left} seconds - wrap up politely before that.`;
         }
         if (session.sttNote) clock += `\n${session.sttNote}`;
+        if (session.resumeNote) clock += `\n${session.resumeNote}`;
         return [{ role: 'system', content: sys.content + clock }, ...rest.slice(-HISTORY_MESSAGES)];
       };
 
@@ -530,6 +588,10 @@ export const initPlivoSocket = (wss) => {
         const timer = setTimeout(async () => {
           try {
             if (session.closing || session.finishing || session.turn > 0 || session.isProcessing) return;
+            if (session.holding) {
+              session.timers.push(setTimeout(armOpeningRepeat, 1500));
+              return;
+            }
             // AI still talking, or the caller is talking right now: check again shortly
             if (isAiAudible() || Date.now() - session.lastCallerActivityAt < 2500) {
               const retry = setTimeout(armOpeningRepeat, 1500);
@@ -595,6 +657,7 @@ export const initPlivoSocket = (wss) => {
       // Timer-driven (these are the "priority" settings from the agent form)
       const runTimedAction = async (kind) => {
         if (session.closing || session.finishing) return;
+        if (kind === 'transfer' && session.holding) return; // never transfer a ringing / held line to the team
         session.finishing = true; // stop reacting to the caller while we wrap up
         triggerBargeIn(); // cut whatever the AI is saying / generating
         const lang = session.liveLang;
@@ -702,6 +765,16 @@ export const initPlivoSocket = (wss) => {
           }
 
           await speaker.done();
+          if (speaker.count() > 0) session.resumeNote = '';
+
+          if (action === 'WAIT') {
+            if (gen === session.speechGeneration) enterHold('AI heard a recording', VOICEMAIL_WAIT_MS);
+            return;
+          }
+          if (speaker.count() > 0 && gen === session.speechGeneration) {
+            session.waitStartedAt = 0; // really talking again
+            session.missedOpening = false;
+          }
 
           // Script/AI asked to end or transfer: act only after the closing line has finished playing,
           // and only if the caller did not interrupt in the meantime.
@@ -753,7 +826,9 @@ export const initPlivoSocket = (wss) => {
 
       stt.on('partial', (turnInfo) => {
         session.lastCallerActivityAt = Date.now();
-        if (session.closing || session.finishing || bargeLatched) return;
+        if (session.closing || session.finishing) return;
+        if (turnInfo.text && handleRecording(turnInfo.text, false)) return;
+        if (session.holding || bargeLatched) return;
         if (!(isAiAudible() || session.isProcessing)) return;
 
         const words = realWords(turnInfo.text);
@@ -762,7 +837,7 @@ export const initPlivoSocket = (wss) => {
         // or 3+ real words even if partial confidence is still settling/null
         const clearPartial = hasConfidence
           ? (words.length >= BARGE_IN_MIN_WORDS && conf != null && conf >= BARGE_IN_MIN_CONF) ||
-            (words.length >= BARGE_IN_MIN_WORDS + 1 && (conf == null || conf >= 0.45))
+          (words.length >= BARGE_IN_MIN_WORDS + 1 && (conf == null || conf >= 0.45))
           : words.length >= BARGE_IN_MIN_WORDS || words.some((w) => STOP_WORDS.has(w));
 
         if (clearPartial) {
@@ -784,13 +859,17 @@ export const initPlivoSocket = (wss) => {
           return;
         }
 
-        // Voicemail / IVR / "not reachable" recording: do not hold a conversation with a machine
-        if (Date.now() - session.startedAt < MACHINE_WINDOW_MS && looksLikeMachine(text)) {
-          console.log(`[Plivo][${callId}] voicemail / automated message detected: "${text}"`);
-          session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
-          triggerBargeIn();
-          doEndCall('Voicemail / automated message detected').catch(() => { });
-          return;
+        // Voicemail / unreachable / hold recordings: checked for the whole call, never answered
+        if (handleRecording(text, true)) return;
+
+        if (session.holding) {
+          // Resume only for clear speech with no tone around it (music and ring noise come through as junk text)
+          const conf = turnInfo.avgConfidence;
+          if (Date.now() - session.lastToneAt < 3000 || (conf != null && conf < LOW_CONFIDENCE)) {
+            session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
+            return;
+          }
+          exitHold();
         }
 
         const aiBusy = isAiAudible() || session.isProcessing;
@@ -863,6 +942,7 @@ export const initPlivoSocket = (wss) => {
 
       let loggedFirstFrame = false;
       const quietGain = createQuietGain();
+      const isRinging = createToneDetector();
 
       ws.on('message', async (raw) => {
         try {
@@ -887,6 +967,11 @@ export const initPlivoSocket = (wss) => {
             if (!loggedFirstFrame) {
               loggedFirstFrame = true;
               console.log(`[Plivo][${callId}] first media frame: ${pcm.length} bytes (${bytesToMs(pcm.length)}ms)`);
+            }
+            // Ringing has no words, so it is detected from the audio itself
+            if (TONE_DETECT && isRinging(pcm)) {
+              session.lastToneAt = Date.now();
+              enterHold('ringing tone');
             }
             // 8 kHz s16le to the STT. Only quiet speech is lifted (see createQuietGain); loud/normal audio is untouched.
             stt.sendAudio(quietGain(pcm));
