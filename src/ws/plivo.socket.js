@@ -824,6 +824,9 @@ export const initPlivoSocket = (wss) => {
           }
 
           await speaker.done();
+          if (speaker.count() === 0 && gen === session.speechGeneration) {
+            console.log(`[Plivo][${callId}] no reply spoken (finishReason=${llm.finishReason}, action=${action}, text=${JSON.stringify(llm.text)})`);
+          }
           if (speaker.count() > 0) session.resumeNote = '';
 
           if (action === 'WAIT') {
