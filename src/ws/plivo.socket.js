@@ -949,14 +949,19 @@ export const initPlivoSocket = (wss) => {
             ? words.length === 1 && words[0].length >= 3 && conf != null && conf >= BARGE_IN_SINGLE_WORD_CONF
             : words.length === 1 && (words[0].length >= 3 || STOP_WORDS.has(words[0]));
 
-          if (!isMultiWord && !isClearSingleWord) {
+          const interrupts = isMultiWord || isClearSingleWord;
+          // "haan" / "hello" in the last 3s of the agent's audio is the caller's answer, not background listening
+          const answeringAtEnd = !session.isProcessing && session.pendingSpeech === 0 && session.playingUntil - Date.now() < 3000;
+
+          if (!interrupts && !answeringAtEnd) {
             session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
             console.log(
               `[Plivo][${callId}] ignored barge-in (words=${words.length}, conf=${conf?.toFixed(2) ?? 'n/a'}): "${text}"`
             );
             return;
           }
-          triggerBargeIn();
+          // an answer at the very end does not cut the sentence: the reply is queued after it
+          if (interrupts) triggerBargeIn();
         }
 
         processCallerTurn(text, turnInfo).catch((e) => console.error('[Plivo Turn Error]:', e));
