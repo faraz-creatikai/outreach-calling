@@ -123,6 +123,11 @@ const HANDOFF_FAILED = {
   hi: 'Maaf kijiye, abhi transfer nahi ho paya. Hamari team aapko jaldi call karegi.',
   en: "Sorry, I couldn't transfer you right now. Our team will call you back shortly.",
 };
+// Said only if the model gave nothing twice
+const NO_REPLY = {
+  hi: 'जी, माफ़ कीजिए, क्या आप एक बार फिर बता सकते हैं?',
+  en: 'Sorry, could you say that once more?',
+};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ----- barge-in filter -----
@@ -356,6 +361,8 @@ export const initPlivoSocket = (wss) => {
         speechGeneration: 0, // Increments on barge-in to cancel stale LLM/TTS output
         replySeq: 0,
         lastAssistant: { replyId: -1, index: -1 },
+        held: null, // short reply heard while the agent was busy, answered when it finishes
+        heldTimer: null,
       };
       plivoSessions.set(callId, session);
 
@@ -481,11 +488,11 @@ export const initPlivoSocket = (wss) => {
         session.stt?.updateAgentContext(session.messages[session.lastAssistant.index].content);
       };
 
-      const addUserText = (text) => {
+      const addUserText = (text, saved = false) => {
         const last = session.messages[session.messages.length - 1];
         if (last?.role === 'user') last.content += ' ' + text; // caller continued after an interrupted reply
         else session.messages.push({ role: 'user', content: text });
-        session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
+        if (!saved) session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
       };
 
       const getContext = () => {
@@ -522,16 +529,26 @@ export const initPlivoSocket = (wss) => {
           }
           count += 1;
           session.pendingSpeech += 1;
-          const ttsPromise = synthesizeSpeech({
-            apiKey: session.keys.bakbak,
-            text: sentence,
-            voiceId: session.voiceId,
-            language: session.liveLang,
-            languageHint: detectSentenceLanguage(sentence),
-          }).catch((err) => {
-            console.error('[Plivo TTS Error]:', err.message || err);
-            return null;
-          });
+          const synth = async () => {
+            const out = await synthesizeSpeech({
+              apiKey: session.keys.bakbak,
+              text: sentence,
+              voiceId: session.voiceId,
+              language: session.liveLang,
+              languageHint: detectSentenceLanguage(sentence),
+            });
+            if (!out?.audioBase64) throw new Error('empty audio');
+            return out;
+          };
+          const ttsPromise = synth()
+            .catch((err) => {
+              console.error(`[Plivo TTS Error][${callId}] retrying:`, err.message || err);
+              return gen === session.speechGeneration ? synth() : null;
+            })
+            .catch((err) => {
+              console.error(`[Plivo TTS Error][${callId}] sentence NOT spoken ${JSON.stringify(sentence)}:`, err.message || err);
+              return null;
+            });
 
           chain = chain.then(async () => {
             const tts = await ttsPromise;
@@ -689,11 +706,19 @@ export const initPlivoSocket = (wss) => {
         session.finishing = true;
         session.endReason = reason;
         console.log(`[Plivo][${callId}] ending call (${reason})`);
-        try {
-          await hangupPlivoCall(await getCallUuid());
-        } catch (e) {
-          console.error('[Plivo End Call Error]:', e.message || e);
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+          try {
+            await hangupPlivoCall(await getCallUuid());
+            return;
+          } catch (e) {
+            console.error(`[Plivo End Call Error][${callId}] attempt ${attempt}:`, e.message || e);
+            if (attempt < 2) await sleep(1000);
+          }
         }
+        // the call is still up: keep listening instead of staying deaf
+        session.finishing = false;
+        session.endReason = null;
+        console.error(`[Plivo][${callId}] hang up failed -> listening again`);
       };
 
       const doTransfer = async (reason) => {
@@ -746,6 +771,7 @@ export const initPlivoSocket = (wss) => {
 
       // ----- one caller turn: final transcript -> LLM (streaming) -> TTS (per sentence) -----
       const processCallerTurn = async (userText, turnInfo) => {
+        session.held = null; // a newer turn replaces a held word
         const turn = ++session.turn;
         const gen = session.speechGeneration;
         session.isProcessing = true;
@@ -764,7 +790,7 @@ export const initPlivoSocket = (wss) => {
           const lowConf = turnInfo.avgConfidence != null && turnInfo.avgConfidence < LOW_CONFIDENCE;
           // The caller said exactly the same thing as last turn: the STT is stuck on a word it cannot recognise
           // (e.g. a place name heard as "See scheme" three times). Asking the same question again will not help.
-          const norm = userText.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+          const norm = userText.toLowerCase().replace(/[^\p{L}\p{M}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
           const repeated = !!norm && norm === session.lastCallerNorm;
           session.lastCallerNorm = norm;
           session.sttNote = repeated
@@ -772,7 +798,10 @@ export const initPlivoSocket = (wss) => {
             : lowConf
               ? '[TRANSCRIPT WARNING] The last caller message was transcribed with LOW confidence and may be wrong or cut off. Do not guess what they meant: if it does not clearly answer your last question, say you did not catch it and ask that same question again.'
               : '';
-          addUserText(userText);
+          if (turnInfo.held) {
+            session.sttNote += '\n[TIMING] The caller said this while you were still speaking, so they may only have been listening. Do not treat it as an answer to a question they had not heard yet.';
+          }
+          addUserText(userText, turnInfo.held);
 
           const speaker = createSpeaker(gen);
           let pending = '';
@@ -791,7 +820,7 @@ export const initPlivoSocket = (wss) => {
             if (speaker.count() >= MAX_SENTENCES || (STOP_AFTER_QUESTION && ASKS_QUESTION.test(s.trim()))) stopQueueing = true;
           };
 
-          const llm = await generateReplyStream({
+          let llm = await generateReplyStream({
             apiKey: session.keys.sarvam,
             messages: getContext(),
             model: session.llmModel,
@@ -809,6 +838,9 @@ export const initPlivoSocket = (wss) => {
                 queueSentence(cut.sentence);
               }
             },
+          }).catch((e) => {
+            console.error(`[Plivo][${callId}] LLM request failed:`, e.message || e);
+            return { text: '', finishReason: 'error' };
           });
           session.totalCostInr += llm.costInr || 0;
           session.cost.llm += llm.costInr || 0;
@@ -821,6 +853,36 @@ export const initPlivoSocket = (wss) => {
           if (tail && !stopQueueing && gen === session.speechGeneration) {
             const cutOff = llm.finishReason === 'length' && !/[.!?।]$/.test(tail) && speaker.count() > 0;
             if (!cutOff) queueSentence(tail);
+          }
+
+          if (speaker.count() === 0 && !action && gen === session.speechGeneration) {
+            console.log(`[Plivo][${callId}] empty reply (finishReason=${llm.finishReason}), retrying once`);
+            try {
+              const retry = await generateReply({
+                apiKey: session.keys.sarvam,
+                messages: getContext(),
+                model: session.llmModel,
+                maxTokens: LLM_MAX_TOKENS,
+              });
+              session.totalCostInr += retry.costInr || 0;
+              session.cost.llm += retry.costInr || 0;
+              addLlmUnits(session.units, retry);
+              llm = { ...retry, finishReason: 'retry' };
+              const found = stripControl(retry.text);
+              action = found.action;
+              let rest = found.text.trim();
+              let cut;
+              while (rest && (cut = takeSentence(rest + ' '))) {
+                queueSentence(cut.sentence);
+                rest = cut.rest.trim();
+              }
+              if (gen === session.speechGeneration) queueSentence(rest);
+            } catch (e) {
+              console.error(`[Plivo][${callId}] LLM retry failed:`, e.message || e);
+            }
+            if (speaker.count() === 0 && !action && gen === session.speechGeneration) {
+              queueSentence(NO_REPLY[session.liveLang] || NO_REPLY.hi);
+            }
           }
 
           await speaker.done();
@@ -911,6 +973,18 @@ export const initPlivoSocket = (wss) => {
         }
       });
 
+      // Answer a held word once the agent has finished and the caller is quiet
+      const flushHeld = () => {
+        clearTimeout(session.heldTimer);
+        if (!session.held || session.closing || session.finishing || session.holding) return;
+        if (isAiAudible() || session.isProcessing || Date.now() - session.lastCallerActivityAt < 800) {
+          session.heldTimer = setTimeout(flushHeld, 200);
+          return;
+        }
+        const { text, turnInfo } = session.held;
+        processCallerTurn(text, { ...turnInfo, held: true }).catch((e) => console.error('[Plivo Turn Error]:', e));
+      };
+
       const onFinal = async (turnInfo, alreadyCut) => {
         const text = turnInfo.text;
         if (!text || !/[\p{L}\p{N}]/u.test(text)) return; // empty / punctuation-only final: ignore
@@ -969,9 +1043,9 @@ export const initPlivoSocket = (wss) => {
 
           if (!interrupts && !answeringAtEnd) {
             session.transcript.push({ role: 'user', text, ts: new Date().toISOString() });
-            console.log(
-              `[Plivo][${callId}] ignored barge-in (words=${words.length}, conf=${conf?.toFixed(2) ?? 'n/a'}): "${text}"`
-            );
+            session.held = { text, turnInfo };
+            console.log(`[Plivo][${callId}] held until the agent finishes: "${text}"`);
+            flushHeld();
             return;
           }
           // an answer at the very end does not cut the sentence: the reply is queued after it
@@ -1007,6 +1081,7 @@ export const initPlivoSocket = (wss) => {
         plivoSessions.delete(callId);
         s.closing = true;
         s.timers.forEach(clearTimeout);
+        clearTimeout(s.heldTimer);
 
         // Terminate the STT session and WAIT for its final turn: if the caller hung up mid-sentence,
         // that last (formatted) transcript is delivered during Terminate. Also stops STT billing.
