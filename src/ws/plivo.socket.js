@@ -40,7 +40,9 @@ const VOICE_RULES = `
 The agent instructions above are the authority on what to say, the flow, the length of replies, the tone and the language. Follow them.
 - Your words are converted to speech: output plain speech only (no markdown, lists, emojis, symbols, brackets or stage directions). Never output a lone "." or "...".
 - The caller's text comes from automatic phone speech-to-text and can be wrong, cut off, or noise. If it does not make sense, ask the caller to repeat instead of assuming what they meant.
-- The opening greeting has already been spoken (it is the first assistant message). Avoid repeating what you have already said, unless the caller asks you to or your instructions require it.`;
+`;
+
+//extra voice rule : - The opening greeting has already been spoken (it is the first assistant message). Avoid repeating what you have already said, unless the caller asks you to or your instructions require it.
 
 // Language is fully decided by the tenant's prompt (which language, when to switch, how to mix languages).
 // The agent "language" field is ONLY a fallback for prompts that say nothing about language.
@@ -50,12 +52,16 @@ const buildLanguageRules = (lang) => `
 - The agent instructions above fully decide the language: which language to speak, when to switch, and how to mix languages (for example: follow the caller's language, speak only Hindi, or natural Hindi + English mixed like many Indians speak). Follow them exactly, whatever they say.
 - ONLY if the instructions say nothing about language: default to ${lang === 'en' ? 'English' : 'Hinglish (Hindi + English mixed)'} and follow the language the caller speaks.
 
-- Short Indian phone cues:
+
+`;
+
+/* 
+- Short Indian phone cues ( add inside buildlangaugerules end ):
   * Agreement / listening ("ji", "ji haan", "haan", "achha", "theek hai", "sahi hai", "bilkul", "hmm", "ok", "boliye", "bataiye", "samjha"): the caller agrees or is listening—acknowledge smoothly and move to the next step of your script.
   * Hesitation / thinking ("achha...", "dekhte hain", "soch ke batata hoon", "puch ke bataunga", "shayad", "baad mein"): the caller is unsure or needs time—handle politely without pushing too hard.
   * Disagreement / refusal / stop ("nahi", "na", "nahi chahiye", "interest nahi", "rehne do", "mat karo", "galat", "busy hoon", "ruko", "baad mein call karna", "no", "not interested"): respect it immediately—either ask for a callback time or wrap up politely.
 
-`;
+*/
 
 const ACCURACY_RULES = `
 
@@ -492,6 +498,11 @@ export const initPlivoSocket = (wss) => {
         }
         if (session.sttNote) clock += `\n${session.sttNote}`;
         if (session.resumeNote) clock += `\n${session.resumeNote}`;
+
+        // agent history
+        if (session.messages.some((m) => m.role === 'assistant')) {
+          clock += '\nYour earlier messages in this conversation have already been sent to the call.';
+        }
         return [{ role: 'system', content: sys.content + clock }, ...rest.slice(-HISTORY_MESSAGES)];
       };
 
@@ -888,7 +899,7 @@ export const initPlivoSocket = (wss) => {
         // or 3+ real words even if partial confidence is still settling/null
         const clearPartial = hasConfidence
           ? (words.length >= BARGE_IN_MIN_WORDS && conf != null && conf >= BARGE_IN_MIN_CONF) ||
-            (words.length >= BARGE_IN_MIN_WORDS + 1 && (conf == null || conf >= 0.45))
+          (words.length >= BARGE_IN_MIN_WORDS + 1 && (conf == null || conf >= 0.45))
           : words.length >= BARGE_IN_MIN_WORDS || words.some((w) => STOP_WORDS.has(w));
 
         if (clearPartial) {
