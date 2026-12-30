@@ -7,7 +7,7 @@ import { generateReply, generateReplyStream } from '../services/llm.service.js';
 import { keysFrom } from '../services/tenantKeys.service.js';
 import { synthesizeSpeech, toSpeakable } from '../services/tts.service.js';
 import { emptyUnits, addLlmUnits } from '../config/pricing.js';
-import { buildLeadBlock, fillGreeting } from '../services/leadContext.service.js';
+import { buildLeadBlock, fillGreeting, cleanLeadContext } from '../services/leadContext.service.js';
 import { classifyLine, createToneDetector, LINE_JUDGE_PROMPT } from '../services/lineState.service.js';
 
 const plivoSessions = new Map();
@@ -40,7 +40,7 @@ const VOICE_RULES = `
 The agent instructions above are the authority on what to say, the flow, the length of replies, the tone and the language. Follow them.
 - Your words are converted to speech: output plain speech only (no markdown, lists, emojis, symbols, brackets or stage directions). Never output a lone "." or "...".
 - The caller's text comes from automatic phone speech-to-text and can be wrong, cut off, or noise. If it does not make sense, ask the caller to repeat instead of assuming what they meant.
-- The opening greeting has already been spoken (it is the first assistant message). Do not repeat anything you have already said earlier in the call.`;
+- The opening greeting has already been spoken (it is the first assistant message). Avoid repeating what you have already said, unless the caller asks you to or your instructions require it.`;
 
 // Language is fully decided by the tenant's prompt (which language, when to switch, how to mix languages).
 // The agent "language" field is ONLY a fallback for prompts that say nothing about language.
@@ -288,8 +288,11 @@ export const initPlivoSocket = (wss) => {
       const transferNumber = callLog.agent?.transferNumber || null;
       const maxCallDurationSec = callLog.agent?.maxCallDurationSec || null;
       const transferAfterSec = transferNumber ? callLog.agent?.transferAfterSec || null : null;
+      // {{domain}} in the agent prompt. Only this placeholder is replaced; the rest of the prompt is left exactly as written.
+      const domain = cleanLeadContext(callLog.leadContext).find((i) => i.label.toLowerCase() === 'domain')?.value;
+      const filledPrompt = basePrompt.replace(/\{\{\s*domain\s*\}\}/gi, () => domain || 'आपकी website');
       const systemPrompt =
-        basePrompt +
+        filledPrompt +
         buildLeadBlock(callLog.leadContext) +
         VOICE_RULES +
         buildLanguageRules(callLog.agent?.language) +
@@ -501,6 +504,7 @@ export const initPlivoSocket = (wss) => {
         const queue = (rawSentence) => {
           // never send punctuation-only / markdown / "..." fragments to the voice engine (that is the spoken "dot")
           const sentence = toSpeakable(rawSentence);
+          if (gen !== session.speechGeneration) return; // reply was already cancelled
           if (!sentence) {
             if (rawSentence && rawSentence.trim()) console.log(`[Plivo][${callId}] dropped non-speakable fragment: ${JSON.stringify(rawSentence)}`);
             return;
@@ -548,7 +552,8 @@ export const initPlivoSocket = (wss) => {
             const spoken = detectLiveLang(sentence);
             if (spoken) session.liveLang = spoken;
           }).finally(() => {
-            session.pendingSpeech = Math.max(0, session.pendingSpeech - 1);
+            // a barge-in already reset the counter for cancelled sentences
+            if (gen === session.speechGeneration) session.pendingSpeech = Math.max(0, session.pendingSpeech - 1);
           });
         };
 
@@ -870,6 +875,9 @@ export const initPlivoSocket = (wss) => {
       stt.on('partial', (turnInfo) => {
         session.lastCallerActivityAt = Date.now();
         if (session.closing || session.finishing) return;
+        if (process.env.STT_DEBUG === 'true' && (isAiAudible() || session.isProcessing)) {
+          console.log(`[Plivo][${callId}] partial while AI busy: "${turnInfo.text}"`);
+        }
         if (turnInfo.text && handleRecording(turnInfo.text, false)) return;
         if (session.holding || bargeLatched) return;
         if (!(isAiAudible() || session.isProcessing)) return;
@@ -927,6 +935,10 @@ export const initPlivoSocket = (wss) => {
         }
 
         const aiBusy = isAiAudible() || session.isProcessing;
+
+        if (aiBusy || alreadyCut) {
+          console.log(`[Plivo][${callId}] caller spoke while AI busy (alreadyCut=${alreadyCut}, audibleLeftMs=${Math.max(0, session.playingUntil - Date.now())}): "${text}"`);
+        }
 
         // Only applies while AI is speaking/thinking (AI-silent listening path is untouched)
         if (aiBusy && !alreadyCut) {
